@@ -1,0 +1,12 @@
+[Unit]
+Description=Restore Getac F110G4 eGalaxTouch EXC3188 mode (touch/pen/glove)
+After=multi-user.target suspend.target hibernate.target hybrid-sleep.target
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/getac-touch restore
+RemainAfterExit=no
+
+[Install]
+WantedBy=multi-user.target suspend.target hibernate.target hybrid-sleep.target

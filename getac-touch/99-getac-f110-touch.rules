@@ -1,0 +1,7 @@
+# Getac F110G4 eGalaxTouch EXC3188-1515 (0EEF:C07A) vendor HID access
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0eef", ATTRS{idProduct}=="c07a", GROUP="input", MODE="0660", TAG+="uaccess"
+
+# Ignore eGalaxTouch EXC3188 legacy fallback mouse collection (COL04 "UNKNOWN")
+# so libinput/Mutter does not treat it as an always-attached external mouse,
+# enabling GNOME Tablet Mode, Auto-Rotation, and automatic On-Screen Keyboard.
+ACTION=="add|change", SUBSYSTEM=="input", ENV{ID_VENDOR_ID}=="0eef", ENV{ID_MODEL_ID}=="c07a", ENV{ID_INPUT_MOUSE}=="1", ENV{LIBINPUT_IGNORE_DEVICE}="1"

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode_out="$(getac-touch mode next)"
+mode_key="$(printf '%s' "$mode_out" | awk '{print $1}')"
+
+case "$mode_key" in
+    touch)
+        title="Modo Táctil (Dedo)"
+        body="Pantalla optimizada para dedo"
+        icon="input-touchscreen"
+        ;;
+    pen)
+        title="Modo Lápiz (Punta dura)"
+        body="Pantalla optimizada para lápiz capacitivo"
+        icon="input-tablet"
+        ;;
+    glove)
+        title="Modo Guante"
+        body="Alta sensibilidad táctil activada"
+        icon="preferences-desktop-peripherals"
+        ;;
+    *)
+        title="Modo Pantalla Táctil"
+        body="$mode_out"
+        icon="input-touchscreen"
+        ;;
+esac
+
+echo "$title"
+if command -v notify-send >/dev/null 2>&1; then
+    notify-send -a "Getac F110G4" -i "$icon" -t 2000 "$title" "$body" || true
+fi

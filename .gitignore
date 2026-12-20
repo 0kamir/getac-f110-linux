@@ -1,0 +1,20 @@
+# Build artifacts
+*.o
+*.ko
+*.mod
+*.mod.c
+*.symvers
+*.order
+.*.cmd
+.tmp_versions/
+Module.symvers
+modules.order
+
+# Compiled binaries
+getac-touch/getac-touch
+getac-touch/test_protocol
+
+# Editor / OS junk
+*~
+*.swp
+.DS_Store
