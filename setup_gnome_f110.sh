@@ -11,10 +11,10 @@ usage() {
 Usage: $(basename "$0") [--dry-run] [--skip-packages] [--user <username>]
 
 Post-install configuration for Getac F110G4 running CachyOS + GNOME:
-  1. Installs required packages (dkms, headers, LTS kernel, gpsd, iio-sensor-proxy, etc.)
-  2. Runs linux/install.sh (getac-touch, getac-touch-cycle, udev, systemd, getac_f110 DKMS)
-  3. Configures gpsd for internal GPS (/dev/ttyS1)
-  4. Enables iio-sensor-proxy and binds physical button P1 (XF86Launch1) to getac-touch-cycle
+  1. Installs required packages (dkms, headers, LTS kernel, gpsd, GTK4/libadwaita, GStreamer, ffmpeg, exiftool)
+  2. Runs install.sh (getac-touch, getac_f110 DKMS, F110 Control, F110 Camera, udev rules)
+  3. Configures gpsd with USB auto-detection (handles external USB GNSS receivers cleanly)
+  4. Enables iio-sensor-proxy, binds physical bezel buttons (XF86Launch1-4), and disables Ctrl+Alt+Del logout collision
 EOF
 }
 
@@ -50,9 +50,12 @@ if [[ "$SKIP_PACKAGES" -eq 0 ]]; then
     if command -v pacman >/dev/null 2>&1; then
         run pacman -S --needed --noconfirm \
             dkms linux-cachyos-headers linux-cachyos-lts linux-cachyos-lts-headers \
-            gpsd iio-sensor-proxy libnotify evtest v4l-utils flatpak
+            gpsd iio-sensor-proxy libnotify evtest v4l-utils flatpak \
+            python-gobject gtk4 libadwaita python-cairo \
+            gstreamer gst-plugins-good gst-plugins-bad gst-plugin-gtk \
+            ffmpeg perl-image-exiftool
     else
-        echo "  (pacman not found; install dkms, kernel headers, gpsd, iio-sensor-proxy, libnotify, evtest, v4l-utils manually)"
+        echo "  (pacman not found; install dkms, kernel headers, gpsd, iio-sensor-proxy, libnotify, evtest, v4l-utils, python-gobject, gtk4, libadwaita, python-cairo, gstreamer plugins, ffmpeg, and exiftool manually)"
     fi
 else
     echo "==> [1/4] Skipping package installation (--skip-packages)."
@@ -65,16 +68,18 @@ else
     "${SCRIPT_DIR}/install.sh"
 fi
 
-echo "==> [3/4] Configuring gpsd for internal GPS (/dev/ttyS1)..."
+echo "==> [3/4] Configuring gpsd (USB auto-detect; internal COM2 note)..."
 GPSD_CONF="/etc/default/gpsd"
 if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] write $GPSD_CONF (START_DAEMON=\"true\", USBAUTO=\"false\", DEVICES=\"/dev/ttyS1\", GPSD_OPTIONS=\"-n\")"
+    echo "[dry-run] write $GPSD_CONF (START_DAEMON=\"true\", USBAUTO=\"true\", DEVICES=\"\", GPSD_OPTIONS=\"-n\")"
 else
     cat > "$GPSD_CONF" <<'EOF'
-# Getac F110G4 internal serial GPS (COM2 -> /dev/ttyS1)
+# Getac F110G4 GPS configuration
+# Units with the optional internal GPS (ACPI\GET1301) use COM2 (/dev/ttyS3, 0x2E8).
+# USBAUTO="true" automatically supports external USB GNSS receivers (e.g., u-blox 8).
 START_DAEMON="true"
-USBAUTO="false"
-DEVICES="/dev/ttyS1"
+USBAUTO="true"
+DEVICES=""
 GPSD_OPTIONS="-n"
 EOF
 fi
@@ -84,27 +89,38 @@ if command -v systemctl >/dev/null 2>&1; then
     run systemctl enable --now iio-sensor-proxy.service || true
 fi
 
-echo "==> [4/4] Configuring GNOME shortcut (P1 / XF86Launch1 -> getac-touch-cycle)..."
+echo "==> [4/4] Configuring GNOME bezel button shortcuts (XF86Launch1-4)..."
 configure_gnome_cmd='
 set -euo pipefail
-BASE="/org/gnome/settings-daemon/plugins/media-keys"
-ENTRY="${BASE}/custom-keybindings/getac-touch-mode/"
-CUR="$(gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings)"
-if [[ "$CUR" == "@as []" ]]; then
-    NEW="['"'"'${ENTRY}'"'"']"
-elif [[ "$CUR" != *"${ENTRY}"* ]]; then
-    NEW="${CUR%]}, '"'"'${ENTRY}'"'"']"
-else
-    NEW="$CUR"
-fi
-gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "$NEW"
-gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${ENTRY} name "Getac Touch/Pen/Glove Mode"
-gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${ENTRY} command "/usr/local/bin/getac-touch-cycle"
-gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${ENTRY} binding "XF86Launch1"
+BASE="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+
+# Reset briefly to avoid transient duplicate-accelerator errors in gsd-media-keys
+gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "[]"
+# F110G4 EC emits hardware Ctrl+Alt+Del alongside P1 long-press; prevent unintended logout popup
+gsettings set org.gnome.settings-daemon.plugins.media-keys logout "[]"
+
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${BASE}/getac-sunlight-mode/ name "Getac: Sunlight Mode"
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${BASE}/getac-sunlight-mode/ command "/usr/local/bin/getac-sunlight-toggle"
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${BASE}/getac-sunlight-mode/ binding "XF86Launch1"
+
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${BASE}/getac-touch-mode/ name "Getac: Touch/Pen/Glove Mode"
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${BASE}/getac-touch-mode/ command "/usr/local/bin/getac-touch-cycle"
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${BASE}/getac-touch-mode/ binding "XF86Launch2"
+
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${BASE}/getac-f110-camera/ name "Getac: F110 Camera (GPS)"
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${BASE}/getac-f110-camera/ command "/usr/local/bin/f110-camera --trigger"
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${BASE}/getac-f110-camera/ binding "XF86Launch3"
+
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${BASE}/getac-f110-control/ name "Getac: F110 Control"
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${BASE}/getac-f110-control/ command "/usr/local/bin/f110-control"
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${BASE}/getac-f110-control/ binding "XF86Launch4"
+
+sleep 0.5
+gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "['"'"'${BASE}/getac-sunlight-mode/'"'"', '"'"'${BASE}/getac-touch-mode/'"'"', '"'"'${BASE}/getac-f110-camera/'"'"', '"'"'${BASE}/getac-f110-control/'"'"']"
 '
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] gsettings bind XF86Launch1 (KEY_PROG1 / P1) -> /usr/local/bin/getac-touch-cycle"
+    echo "[dry-run] gsettings set logout [] and bind XF86Launch1-4 -> sunlight, touch-cycle, f110-camera --trigger, f110-control"
     echo "[dry-run] Note: GNOME Wayland auto-shows on-screen keyboard on touch input (or enable via Settings -> Accessibility -> Typing -> Screen Keyboard)."
 elif [[ -n "$TARGET_USER" ]]; then
     TARGET_UID="$(id -u "$TARGET_USER" 2>/dev/null || true)"
@@ -113,11 +129,7 @@ elif [[ -n "$TARGET_USER" ]]; then
             bash -c "$configure_gnome_cmd" || echo "  (warning: gsettings call failed; run as user inside GNOME session)"
     else
         echo "  No active GNOME D-Bus session found for user '$TARGET_USER'."
-        echo "  Run this inside your GNOME session to bind button P1:"
-        echo "    gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings \"['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/getac-touch-mode/']\""
-        echo "    gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/getac-touch-mode/ name 'Getac Touch/Pen/Glove Mode'"
-        echo "    gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/getac-touch-mode/ command '/usr/local/bin/getac-touch-cycle'"
-        echo "    gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/getac-touch-mode/ binding 'XF86Launch1'"
+        echo "  Run inside your GNOME session to bind XF86Launch1-4 (sunlight, touch-cycle, f110-camera, f110-control)."
     fi
 fi
 

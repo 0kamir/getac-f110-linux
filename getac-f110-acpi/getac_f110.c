@@ -9,7 +9,9 @@
  *   GtcKmdfBs.sys, GuDrvi.dll, GmProfileSettings.xml, and raw DSDT.
  */
 #include <linux/acpi.h>
+#include <linux/delay.h>
 #include <linux/input.h>
+#include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -67,11 +69,26 @@
 #define DIMMER_MODE_BLACKOUT  0x0100U
 #define DIMMER_MODE_NV        0x0200U
 
+/* USB PowerShare / battery charging bits (G042 / S043) */
+#define USB_CHARGING_PRESERVE_MASK 0x30U /* EC0.BCB0 (bit 4) | EC0.BCB1 (bit 5) */
+#define USB_CHARGING_ON_BIT        BIT(6) /* 0x40: EC0.BCON */
+
+/* Secondary EC interface (EC2) for rear Flash LED (MCU1: cmd 0x45, subcmd 0x3C) */
+#define GETAC_EC2_DATA_PORT      0x68
+#define GETAC_EC2_CMD_PORT       0x6C
+#define GETAC_EC2_STS_IBF        BIT(1)
+#define GETAC_EC2_CMD_CASCADE    0x45
+#define GETAC_EC2_SUBCMD_FLASH   0x3C
+#define GETAC_FLASH_MODE_STROBE  3
+#define GETAC_FLASH_MODE_TORCH   4
+#define GETAC_FLASH_MAX_LEVEL    3
+
 struct getac_f110_priv {
 	struct device *dev;
 	acpi_handle handle;
 	struct input_dev *input;
 	struct mutex lock;
+	u8 flash_led_level;
 };
 
 static int getac_acpi_get_u32(struct getac_f110_priv *priv,
@@ -97,8 +114,10 @@ static int getac_acpi_set_u32(struct getac_f110_priv *priv,
 			      const char *method, u32 val)
 {
 	union acpi_object arg = {
-		.type = ACPI_TYPE_INTEGER,
-		.integer.value = val,
+		.integer = {
+			.type = ACPI_TYPE_INTEGER,
+			.value = val,
+		},
 	};
 	struct acpi_object_list params = {
 		.count = 1,
@@ -117,6 +136,63 @@ static int getac_acpi_set_u32(struct getac_f110_priv *priv,
 		return -EIO;
 	}
 	return 0;
+}
+
+static int getac_ec2_wait_ibf_clear(void)
+{
+	int i;
+
+	for (i = 0; i < 10000; i++) {
+		if (!(inb(GETAC_EC2_CMD_PORT) & GETAC_EC2_STS_IBF))
+			return 0;
+		udelay(5);
+	}
+	return -ETIMEDOUT;
+}
+
+static int getac_ec2_cascade_write(struct getac_f110_priv *priv, u8 cmd,
+				   u8 subcmd, const u8 *data, u8 count)
+{
+	int i, ret;
+
+	mutex_lock(&priv->lock);
+
+	ret = getac_ec2_wait_ibf_clear();
+	if (ret)
+		goto out;
+	outb(cmd, GETAC_EC2_CMD_PORT);
+
+	ret = getac_ec2_wait_ibf_clear();
+	if (ret)
+		goto out;
+	outb(subcmd, GETAC_EC2_DATA_PORT);
+
+	for (i = 0; i < count; i++) {
+		ret = getac_ec2_wait_ibf_clear();
+		if (ret)
+			goto out;
+		outb(data[i], GETAC_EC2_DATA_PORT);
+	}
+
+out:
+	mutex_unlock(&priv->lock);
+	return ret;
+}
+
+static int getac_flash_led_set(struct getac_f110_priv *priv, u8 level,
+			       u8 dur_div5, u8 mode)
+{
+	const u8 payload[3] = { level, dur_div5, mode };
+	int ret;
+
+	ret = getac_ec2_cascade_write(priv, GETAC_EC2_CMD_CASCADE,
+				      GETAC_EC2_SUBCMD_FLASH, payload,
+				      ARRAY_SIZE(payload));
+	if (ret)
+		dev_warn(priv->dev,
+			 "EC2 flash LED write (lvl=%u dur=%u mode=%u) failed: %d\n",
+			 level, dur_div5, mode, ret);
+	return ret;
 }
 
 static int getac_rf_show_helper(struct device *dev, char *buf,
@@ -336,14 +412,105 @@ static DEVICE_ATTR_RW(touchscreen_power);
 
 static ssize_t usb_powershare_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	return getac_bool_show_helper(dev, buf, MTC_GET_USB_CHARGING);
+	struct getac_f110_priv *priv = dev_get_drvdata(dev);
+	u32 val = 0;
+	int ret = getac_acpi_get_u32(priv, MTC_GET_USB_CHARGING, &val);
+
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%u\n", !!(val & USB_CHARGING_ON_BIT));
 }
 static ssize_t usb_powershare_store(struct device *dev, struct device_attribute *attr,
 				    const char *buf, size_t count)
 {
-	return getac_bool_store_helper(dev, buf, count, MTC_SET_USB_CHARGING);
+	struct getac_f110_priv *priv = dev_get_drvdata(dev);
+	u32 cur = 0, next;
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	ret = getac_acpi_get_u32(priv, MTC_GET_USB_CHARGING, &cur);
+	if (ret)
+		return ret;
+
+	next = cur & USB_CHARGING_PRESERVE_MASK;
+	if (enable)
+		next |= USB_CHARGING_ON_BIT;
+
+	ret = getac_acpi_set_u32(priv, MTC_SET_USB_CHARGING, next);
+	return ret ? ret : (int)count;
 }
 static DEVICE_ATTR_RW(usb_powershare);
+
+static ssize_t flash_led_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct getac_f110_priv *priv = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", priv->flash_led_level);
+}
+static ssize_t flash_led_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct getac_f110_priv *priv = dev_get_drvdata(dev);
+	unsigned int val = 0;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &val);
+	if (ret)
+		return ret;
+
+	if (val > GETAC_FLASH_MAX_LEVEL)
+		val = GETAC_FLASH_MAX_LEVEL;
+
+	ret = getac_flash_led_set(priv, (u8)val, 0, GETAC_FLASH_MODE_TORCH);
+	if (ret)
+		return ret;
+
+	priv->flash_led_level = (u8)val;
+	return (ssize_t)count;
+}
+static DEVICE_ATTR_RW(flash_led);
+
+static ssize_t flash_strobe_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct getac_f110_priv *priv = dev_get_drvdata(dev);
+	unsigned int level = 0;
+	unsigned int ms = 350;
+	char tmp[32];
+	int parsed;
+	int ret;
+	u8 dur;
+
+	strscpy(tmp, buf, sizeof(tmp));
+	parsed = sscanf(tmp, "%u %u", &level, &ms);
+	if (parsed < 1)
+		return -EINVAL;
+
+	if (level == 0) {
+		ret = getac_flash_led_set(priv, 0, 0, GETAC_FLASH_MODE_TORCH);
+		if (ret)
+			return ret;
+		priv->flash_led_level = 0;
+		return (ssize_t)count;
+	}
+
+	if (level > GETAC_FLASH_MAX_LEVEL)
+		level = GETAC_FLASH_MAX_LEVEL;
+	ms = clamp_t(unsigned int, ms, 5U, 400U);
+	dur = (u8)clamp_t(unsigned int, ms / 5U, 1U, 80U);
+
+	ret = getac_flash_led_set(priv, (u8)level, dur, GETAC_FLASH_MODE_STROBE);
+	if (ret)
+		return ret;
+
+	priv->flash_led_level = 0;
+	return (ssize_t)count;
+}
+static DEVICE_ATTR_WO(flash_strobe);
 
 static struct attribute *getac_f110_attrs[] = {
 	&dev_attr_features.attr,
@@ -363,6 +530,8 @@ static struct attribute *getac_f110_attrs[] = {
 	&dev_attr_blackout_mode.attr,
 	&dev_attr_touchscreen_power.attr,
 	&dev_attr_usb_powershare.attr,
+	&dev_attr_flash_led.attr,
+	&dev_attr_flash_strobe.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(getac_f110);
@@ -382,16 +551,21 @@ static void getac_acpi_notify(acpi_handle handle, u32 event, void *data)
 	(void)handle;
 
 	switch (event) {
-	case 0x80: /* P1 Extra short */
+	case 0x80: /* Extra button short */
+	case 0x98:
 		getac_report_key(priv->input, KEY_PROG1);
 		break;
-	case 0xB0: /* P1 Extra long */
+	case 0xB0: /* 3-dot button long (_Q83 = 0xC2) */
+	case 0x99:
+	case 0xC2:
 		getac_report_key(priv->input, KEY_PROG2);
 		break;
-	case 0x8C: /* P2 short */
+	case 0x8C: /* 3-dot button short (_Q70 = 0x96) */
+	case 0x96:
 		getac_report_key(priv->input, KEY_PROG3);
 		break;
-	case 0xBC: /* P2 long */
+	case 0xBC: /* Bezel P1 (_Q71 = 0x97) */
+	case 0x97:
 		getac_report_key(priv->input, KEY_PROG4);
 		break;
 	case 0x82: /* P3 WinKey short */
@@ -484,6 +658,10 @@ static void getac_f110_remove_common(struct platform_device *pdev)
 
 	if (!priv)
 		return;
+	if (priv->flash_led_level) {
+		getac_flash_led_set(priv, 0, 0, GETAC_FLASH_MODE_TORCH);
+		priv->flash_led_level = 0;
+	}
 	acpi_remove_notify_handler(priv->handle, ACPI_DEVICE_NOTIFY,
 				   getac_acpi_notify);
 	getac_acpi_set_u32(priv, MTC_SET_APP_CONNECT, 0);
@@ -506,8 +684,13 @@ static int getac_f110_suspend(struct device *dev)
 {
 	struct getac_f110_priv *priv = dev_get_drvdata(dev);
 
-	if (priv)
+	if (priv) {
+		if (priv->flash_led_level) {
+			getac_flash_led_set(priv, 0, 0, GETAC_FLASH_MODE_TORCH);
+			priv->flash_led_level = 0;
+		}
 		getac_acpi_set_u32(priv, MTC_SET_APP_CONNECT, 0);
+	}
 	return 0;
 }
 

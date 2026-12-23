@@ -22,13 +22,22 @@ Tested live on **CachyOS (Arch-based)** with **Linux 7.3.9-1-cachyos (Clang/LLVM
    - On GNOME/Mutter, that permanently attached fake mouse suppresses Tablet Mode, hides the **Auto-Rotate** toggle, and breaks automatic On-Screen Keyboard activation.
    - Our udev rule sets `ENV{LIBINPUT_IGNORE_DEVICE}="1"` strictly on the `ID_INPUT_MOUSE=1` node while keeping `ID_INPUT_TOUCHSCREEN=1` untouched.
 
-3. **`ACPI\MTC0303` Platform Driver (`getac-f110-acpi/`, DKMS)**
+3. **`ACPI\MTC0303` Platform Driver + EC2 Rear Flash LED (`getac-f110-acpi/`, DKMS)**
    - Exposes Getac BIOS/EC controls directly via sysfs (`/sys/bus/platform/devices/MTC0303:00/`):
      - **RF power controls (`G00C` / `S00D`):** `wlan_power`, `bt_power`, `gps_power`, `nfc_power`, `wwan_power`, `rf_status`, `rf_switch`
-     - **Display & power:** `sunlight_mode`, `light_sensor`, `eco_mode`, `blackout_mode`, `touchscreen_power`, `usb_powershare`, `backlight_steps`
+     - **Display & power:** `sunlight_mode`, `light_sensor`, `eco_mode`, `blackout_mode`, `touchscreen_power`, `usb_powershare` (preserves `0x30`, toggles `BIT(6)` `EC0.BCON`), `backlight_steps`
+     - **Rear Flash LED (`EC2` `0x6C`/`0x68`, `cmd 0x45`, `subcmd 0x3C`):** `flash_led` (continuous torch levels `0..3`, auto-off on suspend/remove) and `flash_strobe` (`"<level> <ms>"`, 5–400 ms hardware-timed pulse)
      - **Mechanical state:** `slate_mode`, `dock_state`
-   - Maps physical bezel buttons **P1–P5** (short & long press notify codes `0x80`–`0xBA`) to Linux input events (`KEY_PROG1`–`KEY_PROG4`, `KEY_LEFTMETA`, `KEY_ROTATE_DISPLAY`, `KEY_VOLUMEUP`, `KEY_VOLUMEDOWN`).
-   - Auto-detects Clang/LLVM-built kernels (e.g., CachyOS) and builds cleanly on both GCC and Clang via DKMS.
+   - Fixes Clang/LLVM designated union initialization for ACPI integer evaluation (`S0xx`/`MFFF` methods work reliably on both Clang and GCC kernels).
+   - Maps physical bezel buttons **P1–P5** including live-verified F110G4 notify codes (`0x96` `_Q70` 3-dot short → `KEY_PROG3`, `0xC2` `_Q83` 3-dot long → `KEY_PROG2`, `0x97` `_Q71` P1 short → `KEY_PROG4`, `0x80`/`0x98` → `KEY_PROG1`).
+
+4. **Native GTK4 / libadwaita Apps (`getac-f110-control/`)**
+   - **`f110-control`**: Hardware control panel (*Táctil*, *Energía* dual-battery, *GPS*, *Cámara* + rear Flash LED torch toggle, *Sistema* + RF radios), rootless via `99-getac-f110-acpi.rules`.
+   - **`f110-camera`**: Full-screen GPS field camera built for `1366×768`:
+     - Low-CPU `1280×720` GStreamer live viewfinder with dynamic low-light framerate and automatic **Mutter display rotation** (`org.gnome.Mutter.DisplayConfig` `0°/90°/180°/270°`).
+     - Full **8 MP (`3264×2448`)** still capture via zero-PNG in-memory `bgr0` → Cairo → JPEG pipeline with full-width GPS telemetry bar and standard **EXIF GPS** tags (QField/QGIS ready).
+     - Realtek UVC `Unit 6` hardware **Touch-to-Focus + Touch-to-Exposure ROI** (with inverse coordinate mapping when rotated), **EV (`-6..+6`)**, **ISO (`Auto`, `100`–`1600`)**, and **3A convergence check**.
+     - **EC Flash LED** control (`Off` / `Auto` via ambient lux sensor / `Flash On` / `Linterna`) and **5-frame Multi-Frame Low-Light** (`tmix`) mode.
 
 ---
 
@@ -38,14 +47,15 @@ Tested live on **CachyOS (Arch-based)** with **Linux 7.3.9-1-cachyos (Clang/LLVM
 |---|---|---|---|
 | Touchscreen + Hard-Tip Stylus + Glove | `0EEF:C07A` (`EXC3188-1515`) | **Working** | `hid-multitouch` + `getac-touch` |
 | Auto-Rotation & Tablet Mode (GNOME) | `0EEF:C07A` (`COL04`) + Intel ISH | **Working** | `iio-sensor-proxy` + `99-getac-f110-touch.rules` |
-| Bezel Buttons P1–P5 & BIOS/EC Controls | `ACPI\MTC0303` | **Working** | `getac_f110` DKMS module |
+| Bezel Buttons P1–P5 & BIOS/EC Controls | `ACPI\MTC0303` | **Working** | `getac_f110` DKMS module + `f110-control` |
+| Rear Flash LED / Torch | `EC2` (`0x6C`/`0x68`, `MCU1`) | **Working** | `getac_f110` (`flash_led` `0..3`, `flash_strobe`) |
+| Dual Cameras + Realtek UVC XU Controls | `05C8:0435`, `05C8:0700` | **Working** | `uvcvideo` + `f110-camera` (8 MP, AF ROI, ISO, EV, GPS) |
 | Wi-Fi & Bluetooth | Intel AC 8265 (`8086:24FD`, `8087:0A2B`) | **Working** | `iwlwifi`, `btusb` (mainline) |
 | Dual Hot-Swap Batteries & AC | `PNP0C0A\0`, `\1`, `ACPI0003` | **Working** | `battery`, `ac` (mainline) |
 | All 9 Intel ISH Sensors | `8086:9D35`, `8087:0AC2`/`0AC3` | **Working** | `intel-ish-ipc`, `hid-sensor-hub` (mainline) |
-| Dual Cameras | `05C8:0435`, `05C8:0700` | **Working** | `uvcvideo` (mainline) |
 | Audio + Mic + HDMI | Realtek ALC255 (`10EC:0255`) | **Working** | `snd_hda_intel` (mainline) |
 | Radio Switch | `ACPI\INT33D5` (`1071:33D5`) | **Working** | `intel-hid` (mainline) |
-| Internal GPS | `COM2` (`ACPI\PNP0501\2` → `/dev/ttyS1`) | **Detected** | `8250_pnp` + `gpsd` + `gps_power` sysfs |
+| GPS (Internal SKU or USB GNSS) | Optional `ACPI\GET1301` (`COM2` `/dev/ttyS3`) / USB | **Working (USB verified)** | `gpsd` (`USBAUTO="true"`; note `G00C` bit 3 is hardcoded `1` even when optional internal GPS is absent) |
 | NFC | EC-controlled (`nfc_power`) | **Power toggle works** | Enable via sysfs to inspect bus |
 
 ---
@@ -56,10 +66,10 @@ Tested live on **CachyOS (Arch-based)** with **Linux 7.3.9-1-cachyos (Clang/LLVM
 git clone https://github.com/0kamir/getac-f110-linux.git
 cd getac-f110-linux
 
-# Generic Linux (builds getac-touch, installs udev + systemd unit, installs getac_f110 DKMS):
+# Generic Linux (builds getac-touch, installs udev + systemd unit, getac_f110 DKMS, F110 Control & Camera):
 sudo ./install.sh
 
-# Or full CachyOS / Arch + GNOME setup (also installs dkms, LTS headers, gpsd, binds P1 button):
+# Or full CachyOS / Arch + GNOME setup (also installs packages, configures gpsd & binds XF86Launch1-4):
 sudo ./setup_gnome_f110.sh
 ```
 

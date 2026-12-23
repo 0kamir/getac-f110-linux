@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SYSFS="/sys/bus/platform/devices/MTC0303:00/sunlight_mode"
+if [ ! -r "$SYSFS" ]; then
+    notify-send -a "Getac F110G4" -i "display-brightness-symbolic" -t 2500 \
+        "Modo Sol no disponible" "El atributo sunlight_mode no existe" || true
+    exit 1
+fi
+
+cur="$(cat "$SYSFS")"
+if [ "$cur" = "1" ]; then
+    next="0"
+    title="Modo Sol desactivado"
+    body="Perfil de brillo normal"
+else
+    next="1"
+    title="Modo Sol activado"
+    body="Visibilidad exterior optimizada"
+fi
+
+printf '%s\n' "$next" > "$SYSFS"
+echo "$title"
+if command -v notify-send >/dev/null 2>&1; then
+    notify-send -a "Getac F110G4" -i "display-brightness-symbolic" -t 2000 "$title" "$body" || true
+fi

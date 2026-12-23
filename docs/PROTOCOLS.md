@@ -113,18 +113,58 @@ Live `G018` value on this tablet: `256` (`0x0100`).
 - Low byte (`val & 0x00FF`): active flag (`0`=off, non-zero=on).
 - High byte (`val & 0xFF00`): `0x0100` = Blackout mode, `0x0200` = Night Vision mode.
 
-### Physical Bezel Buttons (from `GmProfileSettings.xml`)
+### USB PowerShare / Charging (`G042` / `S043`)
+
+- Preserve `0x30` (`EC0.BCB0` bit 4 | `EC0.BCB1` bit 5).
+- Toggle `BIT(6)` (`0x40` = `EC0.BCON`) to enable/disable USB PowerShare charging.
+
+### Internal GPS Presence Note (`G00C` vs `ACPI\GET1301`)
+
+`G00C` hardcodes bit 3 (GPS connected) and bit 8 (NFC connected) to `1`. Actual optional internal GPS presence is exposed by `ACPI\GET1301` (`\_SB_.PCI0.LPCB._GEO`, gated by `DCGS`). Units without the internal module return `_GEO` status `0` and have no data on `COM2` (`/dev/ttyS3`, `0x2E8`, IRQ 3); external USB GNSS receivers work plug-and-play via `gpsd` with `USBAUTO="true"`.
+
+### Physical Bezel Buttons (from `GmProfileSettings.xml` & live F110G4 EC notifies)
 
 | Button | Label | Short Notify | Long Notify | Linux Key Mapping (`getac_f110.ko`) |
 |---|---|---|---|---|
-| P1 | Extra | `0x80` | `0xB0` | `KEY_PROG1` / `KEY_PROG2` |
-| P2 | P1 | `0x8C` | `0xBC` | `KEY_PROG3` / `KEY_PROG4` |
+| P1 | Extra | `0x80` / `0x98` | `0xB0` / `0x99` / `0xC2` (`_Q83`, 3-dot long) | `KEY_PROG1` / `KEY_PROG2` |
+| P2 | 3-dot / P1 | `0x8C` / `0x96` (`_Q70`, 3-dot short) | `0xBC` / `0x97` (`_Q71`, P1 short) | `KEY_PROG3` / `KEY_PROG4` |
 | P3 | WinKey | `0x82` | `0xB2` | `KEY_LEFTMETA` / `KEY_ROTATE_DISPLAY` |
 | P4 | UP | `0x84` | `0xB4` | `KEY_VOLUMEUP` |
 | P5 | DOWN | `0x8A` | `0xBA` | `KEY_VOLUMEDOWN` |
+
+> **Note:** On F110G4, holding the bezel `P1` button also causes the EC to emit hardware `Ctrl+Alt+Del`. `setup_gnome_f110.sh` clears GNOME's `<Control><Alt>Delete` logout shortcut to prevent unintended logout dialogs.
+
+### Rear Flash LED (`MCU1` via Secondary EC Ports `0x6C` / `0x68`)
+
+Reverse-engineered from `MTCService.exe`, `Gucled.dll`, `GuDrvi.dll` (`FlashLEDCtrl`), and `GtcKmdfBs.sys`. The rear camera USB module (`05C8:0700`) does **not** expose UVC Torch/Flash controls; instead, the F110G4 drives the LED via `ECIF2_CASCADE_WRITE` on the secondary EC interface (`0x6C` cmd/status with `IBF = BIT(1)`, `0x68` data — separate from ACPI EC0 `0x62`/`0x66`):
+
+- Write `cmd = 0x45` to port `0x6C`
+- Write `subcmd = 0x3C` (`SUBCMD_FLASHLED_MODE`) to port `0x68`
+- Write 3 payload bytes to port `0x68`: **`[level, dur_div5, mode]`**
+  - **Torch mode (`mode = 4`):** `dur_div5 = 0`, `level = 0` (OFF) or `1..3` (low / medium / max; values `>= 4` are rejected/OFF by F110G4 EC firmware)
+  - **Flash strobe (`mode = 3`):** `level = 1..3`, `dur_div5 = clamp(ms / 5, 1, 80)` (hardware-timed 5–400 ms pulse)
 
 ---
 
 ## 3. Wireless Radio Event Filter (`ACPI\INT33D5`)
 
 On Windows, `HidEvtFlt.sys` exposes `VID=0x1071 PID=0x33D5` with a single HID input button report (`ReportID=0x01`, `UP=0x0001`, `U=0x00C6` — Wireless Radio Controls). On Linux, this is handled natively by the mainline `intel-hid` kernel driver.
+
+---
+
+## 4. Rear Camera Realtek UVC Extension Unit (`05C8:0700`, `FN80AF-443H`)
+
+Max resolution: `3264×2448 @ 15 fps` (8.0 MP) MJPG, `1920×1080 @ 30 fps` MJPG.  
+Extension **Unit 6** GUID: `{26b8105a-0713-4870-979d-da79444bb68e}` (accessible via standard `UVCIOC_CTRL_QUERY`).
+
+| Selector | Name | Size / Access | Live Range / Notes |
+|---|---|---|---|
+| `1` (`0x01`) | `RTK_EXT_ISP_SPECIAL_EFFECT_CTL` | 2B RW | `0x0000..0x00FF` (default `0x0001`) |
+| `2` (`0x02`) | `RTK_EXT_EVCOM_CTL` | 2B RW (s16 LE) | Hardware EV compensation `-6..+6` |
+| `3` (`0x03`) | `RTK_EXT_CTE_CTL` | 2B RO (u16 LE) | ISP color temperature estimate (Kelvin) |
+| `9` (`0x09`) | `RTK_EXT_ISO_CTL` | 2B RW (u16 LE) | Bitmask `0x01..0x20`: `0x01`=Auto, `0x02`=ISO 100, `0x04`=200, `0x08`=400, `0x10`=800, `0x20`=1600 |
+| `19` (`0x13`) | `RTK_EXT_ROI_MODE_CTL` | 1B RW | `0`=Auto, `1`=Enable ROI |
+| `20` (`0x14`) | `RTK_EXT_ROI_CTL` | 10B RW (`<HHHHH`) | `(top, left, bottom, right, mask)` in `1920×1080` space; `mask = 0x0009` (`AE \| AF`) |
+| `21` (`0x15`) | `RTK_EXT_3ASTS_CTL` | 4B RO | Real-time AE/AF/AWB convergence status |
+
+*(Extension Unit 4 `{1229a78c-47b4-4094-b0ce-db07386fb938}` selectors `10`/`11` perform Realtek's `"REALSIL"` device qualification handshake and do not expose image controls.)*

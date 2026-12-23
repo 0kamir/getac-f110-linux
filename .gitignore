@@ -14,6 +14,10 @@ modules.order
 getac-touch/getac-touch
 getac-touch/test_protocol
 
+# Python cache
+__pycache__/
+*.pyc
+
 # Editor / OS junk
 *~
 *.swp

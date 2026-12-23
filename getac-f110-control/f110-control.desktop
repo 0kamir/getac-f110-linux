@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=F110 Control
+GenericName=Control de Hardware
+Comment=Panel de control táctil para Getac F110G4 (lápiz, pantalla, baterías, GPS y cámara)
+Exec=/usr/local/bin/f110-control
+Icon=f110-control
+Terminal=false
+Categories=Settings;HardwareSettings;System;
+StartupWMClass=f110-control

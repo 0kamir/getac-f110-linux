@@ -1,0 +1,2163 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# F110 Camera — Full-screen GTK4 / libadwaita / GStreamer GPS field camera
+# for the Getac F110G4 rugged tablet on Linux.
+#
+# Original clean-room implementation using standard Linux interfaces:
+#   - GStreamer v4l2src + gtk4paintablesink (1280x720 live viewfinder)
+#   - ffmpeg V4L2 still capture (3264x2448 rear / 1280x720 front)
+#   - gpsd JSON TCP protocol (127.0.0.1:2947)
+#   - Cairo + Pango full-width bottom telemetry bar (in-memory bgr0 pipeline)
+#   - exiftool EXIF GPS metadata embedding (QField / QGIS compatible)
+#   - v4l2-ctl camera sensor controls + Realtek UVC Unit 6 XU
+
+import atexit
+import ctypes
+import fcntl
+import glob
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Gst", "1.0")
+gi.require_version("Pango", "1.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gst, Gtk, Pango, PangoCairo  # noqa: E402
+
+APP_ID = "io.github.okamir.F110Camera"
+APP_PRGNAME = "f110-camera"
+APP_TITLE = "F110 Camera"
+
+GPSD_HOST = "127.0.0.1"
+GPSD_PORT = 2947
+
+POWER_LINE_CHOICES = [
+    ("Desactivado", 0),
+    ("50 Hz", 1),
+    ("60 Hz", 2),
+]
+
+ENHANCE_CHOICES = [
+    ("Desactivada", ""),
+    ("Suave", "hqdn3d=1.2:1.2:3:3,unsharp=5:5:0.45:5:5:0.0"),
+    ("Media (Recomendada)", "hqdn3d=2.0:1.5:4:4,unsharp=5:5:0.85:5:5:0.0"),
+    ("Alta", "hqdn3d=3.0:2.2:5:5,unsharp=5:5:1.25:5:5:0.0"),
+]
+
+EV_CHOICES = [
+    ("-6", -6),
+    ("-4", -4),
+    ("-2", -2),
+    ("0 (Auto)", 0),
+    ("+2", 2),
+    ("+4", 4),
+    ("+6", 6),
+]
+
+ISO_CHOICES = [
+    ("Auto", 0x01),
+    ("ISO 100", 0x02),
+    ("ISO 200", 0x04),
+    ("ISO 400", 0x08),
+    ("ISO 800", 0x10),
+    ("ISO 1600", 0x20),
+]
+
+SCENE_MODES = [
+    (
+        "standard",
+        "Estándar",
+        {"sharpness": 50, "contrast": 36, "gamma": 280, "gain": 64, "backlight_compensation": 0},
+        False,
+    ),
+    (
+        "lowlight",
+        "Poca luz (Multi-frame 8 MP)",
+        {"sharpness": 50, "contrast": 40, "gamma": 240, "gain": 112, "backlight_compensation": 1},
+        True,
+    ),
+    (
+        "outdoor",
+        "Exterior / Sol",
+        {"sharpness": 55, "contrast": 40, "gamma": 230, "gain": 64, "backlight_compensation": 0},
+        False,
+    ),
+]
+
+FLASH_LED_SYSFS = Path("/sys/bus/platform/devices/MTC0303:00/flash_led")
+FLASH_MODES = [
+    ("off", "Flash Off", "flash-off"),
+    ("auto", "Flash Auto", "flash-auto"),
+    ("on", "Flash On", "flash-on"),
+    ("torch", "Linterna", "flash-torch"),
+]
+FLASH_LEVEL_TORCH = 2
+FLASH_LEVEL_CAPTURE = 3
+AUTO_FLASH_LUX_THRESHOLD = 25.0
+
+# Realtek UVC Extension Unit (Unit 6: {26b8105a-0713-4870-979d-da79444bb68e})
+UVCIOC_CTRL_QUERY = 0xC0107521
+UVC_SET_CUR = 0x01
+UVC_GET_CUR = 0x81
+RTK_XU_UNIT = 6
+RTK_XU_EVCOM = 2
+RTK_XU_ISO = 9
+RTK_XU_ROI_MODE = 19
+RTK_XU_ROI_CTL = 20
+RTK_XU_3ASTS = 21
+RTK_ROI_MASK_AE_AF = 0x0009
+
+
+def flash_available() -> bool:
+    return FLASH_LED_SYSFS.exists() and os.access(FLASH_LED_SYSFS, os.W_OK)
+
+
+def flash_set_level(level: int) -> bool:
+    clamped = max(0, min(3, int(level)))
+    try:
+        FLASH_LED_SYSFS.write_text(f"{clamped}\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def flash_off() -> None:
+    if flash_available():
+        flash_set_level(0)
+
+
+atexit.register(flash_off)
+
+
+def read_ambient_lux() -> float | None:
+    for dev_dir in sorted(glob.glob("/sys/bus/iio/devices/iio:device*")):
+        raw_p = Path(dev_dir) / "in_illuminance_raw"
+        scale_p = Path(dev_dir) / "in_illuminance_scale"
+        if not raw_p.exists():
+            continue
+        try:
+            raw = float(raw_p.read_text(encoding="utf-8").strip())
+            scale = float(scale_p.read_text(encoding="utf-8").strip()) if scale_p.exists() else 1.0
+            return raw * scale
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def get_mutter_display_transform() -> int:
+    """Return GNOME Mutter primary logical monitor transform (0..3)."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        res = bus.call_sync(
+            "org.gnome.Mutter.DisplayConfig",
+            "/org/gnome/Mutter/DisplayConfig",
+            "org.gnome.Mutter.DisplayConfig",
+            "GetCurrentState",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
+        )
+        unpacked = res.unpack()
+        logical_monitors = unpacked[2] if len(unpacked) > 2 else []
+        for lm in logical_monitors:
+            if len(lm) >= 5 and lm[4]:
+                return int(lm[3]) % 4
+        if logical_monitors and len(logical_monitors[0]) >= 4:
+            return int(logical_monitors[0][3]) % 4
+    except Exception:
+        pass
+    return 0
+
+
+def camera_video_direction(screen_transform: int, is_rear: bool) -> int:
+    """Map Mutter transform (0..3) to GstVideoOrientationMethod (0..3)."""
+    tf = int(screen_transform) % 4
+    if is_rear:
+        return tf
+    # Front camera faces the opposite side (unmirrored)
+    return {0: 0, 1: 3, 2: 2, 3: 1}[tf]
+
+
+def camera_ffmpeg_rotate_filter(video_dir: int) -> str:
+    """Return ffmpeg rotation filter matching GstVideoOrientationMethod."""
+    return {
+        0: "",
+        1: "transpose=1",
+        2: "hflip,vflip",
+        3: "transpose=2",
+    }.get(int(video_dir) % 4, "")
+
+
+def unrotate_roi_coords(nx: float, ny: float, video_dir: int) -> tuple[float, float]:
+    """Map normalized tap coords on rotated viewfinder back to raw sensor coords."""
+    nx = max(0.0, min(1.0, nx))
+    ny = max(0.0, min(1.0, ny))
+    vd = int(video_dir) % 4
+    if vd == 1:  # 90 CW (90r)
+        return (ny, 1.0 - nx)
+    if vd == 2:  # 180
+        return (1.0 - nx, 1.0 - ny)
+    if vd == 3:  # 90 CCW (90l)
+        return (1.0 - ny, nx)
+    return (nx, ny)
+
+
+class _UvcXuQuery(ctypes.Structure):
+    _fields_ = [
+        ("unit", ctypes.c_uint8),
+        ("selector", ctypes.c_uint8),
+        ("query", ctypes.c_uint8),
+        ("size", ctypes.c_uint16),
+        ("data", ctypes.c_void_p),
+    ]
+
+
+def rtk_xu_query(dev: str, selector: int, query: int, data: bytes) -> tuple[bool, bytes, str]:
+    buf = (ctypes.c_uint8 * len(data)).from_buffer_copy(data)
+    q = _UvcXuQuery(RTK_XU_UNIT, selector, query, len(data), ctypes.addressof(buf))
+    fd = -1
+    try:
+        fd = os.open(dev, os.O_RDWR)
+        fcntl.ioctl(fd, UVCIOC_CTRL_QUERY, q)
+        return True, bytes(buf), ""
+    except OSError as exc:
+        return False, b"", f"errno {exc.errno}: {exc.strerror}"
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def rtk_set_roi(
+    dev: str, nx: float, ny: float, box_half: int = 120
+) -> tuple[bool, tuple[int, int, int, int] | None, str]:
+    """Set hardware Touch-to-Focus + Touch-to-Exposure ROI in 1920x1080 sensor space."""
+    nx = max(0.0, min(1.0, nx))
+    ny = max(0.0, min(1.0, ny))
+    cx = int(round(nx * 1920))
+    cy = int(round(ny * 1080))
+    half_x = max(60, box_half)
+    half_y = max(60, int(round(box_half * 0.85)))
+    left = max(0, cx - half_x)
+    right = min(1920, cx + half_x)
+    top = max(0, cy - half_y)
+    bottom = min(1080, cy + half_y)
+    if right - left < 80:
+        right = min(1920, left + 80)
+        left = max(0, right - 80)
+    if bottom - top < 80:
+        bottom = min(1080, top + 80)
+        top = max(0, bottom - 80)
+
+    ok_mode, _, err_mode = rtk_xu_query(dev, RTK_XU_ROI_MODE, UVC_SET_CUR, b"\x01")
+    if not ok_mode:
+        return False, None, f"ROI_MODE: {err_mode}"
+    payload = struct.pack("<HHHHH", top, left, bottom, right, RTK_ROI_MASK_AE_AF)
+    ok_ctl, _, err_ctl = rtk_xu_query(dev, RTK_XU_ROI_CTL, UVC_SET_CUR, payload)
+    if not ok_ctl:
+        return False, None, f"ROI_CTL: {err_ctl}"
+    return True, (top, left, bottom, right), ""
+
+
+def rtk_clear_roi(dev: str) -> tuple[bool, str]:
+    ok1, _, e1 = rtk_xu_query(dev, RTK_XU_ROI_MODE, UVC_SET_CUR, b"\x00")
+    ok2, _, e2 = rtk_xu_query(dev, RTK_XU_ROI_CTL, UVC_SET_CUR, b"\x00" * 10)
+    if not (ok1 and ok2):
+        return False, e1 or e2
+    return True, ""
+
+
+def rtk_get_ev(dev: str) -> int | None:
+    ok, data, _ = rtk_xu_query(dev, RTK_XU_EVCOM, UVC_GET_CUR, b"\x00\x00")
+    if not ok or len(data) != 2:
+        return None
+    return int(struct.unpack("<h", data)[0])
+
+
+def rtk_set_ev(dev: str, ev: int) -> tuple[bool, str]:
+    ev_clamped = max(-6, min(6, int(ev)))
+    payload = struct.pack("<h", ev_clamped)
+    ok, _, err = rtk_xu_query(dev, RTK_XU_EVCOM, UVC_SET_CUR, payload)
+    return ok, err
+
+
+def rtk_get_iso(dev: str) -> int | None:
+    ok, data, _ = rtk_xu_query(dev, RTK_XU_ISO, UVC_GET_CUR, b"\x00\x00")
+    if not ok or len(data) != 2:
+        return None
+    return int(struct.unpack("<H", data)[0])
+
+
+def rtk_set_iso(dev: str, mask: int) -> tuple[bool, str]:
+    payload = struct.pack("<H", int(mask) & 0x3F)
+    ok, _, err = rtk_xu_query(dev, RTK_XU_ISO, UVC_SET_CUR, payload)
+    return ok, err
+
+
+def rtk_get_3a_status(dev: str) -> bytes | None:
+    ok, data, _ = rtk_xu_query(dev, RTK_XU_3ASTS, UVC_GET_CUR, b"\x00\x00\x00\x00")
+    return data if ok and len(data) == 4 else None
+
+
+def rtk_wait_3a_ready(dev: str, timeout_s: float = 0.85) -> bool:
+    """Poll Realtek 3A status (AE/AF/AWB convergence) before snapping."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        st = rtk_get_3a_status(dev)
+        if st is not None and len(st) == 4 and st[0] != 0 and st[1] != 0:
+            return True
+        time.sleep(0.08)
+    return False
+
+
+def apply_rear_isp_profile(dev: str, profile: dict[str, int]) -> None:
+    v4l2_set_ctrls(dev, {"auto_exposure": 3, "exposure_dynamic_framerate": 1, **profile})
+
+APP_CSS = """
+window.f110-cam-win {
+    background-color: #050709;
+}
+.hud-pill {
+    background-color: rgba(8, 13, 19, 0.72);
+    color: #f4f8fb;
+    border-radius: 999px;
+    padding: 6px 14px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    font-weight: 600;
+}
+.hud-pill-ok {
+    background-color: rgba(8, 36, 30, 0.80);
+    color: #6ee7b7;
+    border: 1px solid rgba(52, 211, 153, 0.55);
+}
+.hud-pill-warn {
+    background-color: rgba(44, 30, 6, 0.80);
+    color: #fcd34d;
+    border: 1px solid rgba(251, 191, 36, 0.55);
+}
+.hud-pill-off {
+    background-color: rgba(38, 14, 18, 0.78);
+    color: #fca5a5;
+    border: 1px solid rgba(248, 113, 113, 0.45);
+}
+.hud-flash-btn {
+    background-color: rgba(8, 13, 19, 0.72);
+    color: #e2e8f0;
+    border-radius: 999px;
+    padding: 0 12px;
+    min-height: 40px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    font-weight: 600;
+}
+.hud-flash-btn:hover {
+    background-color: rgba(24, 38, 52, 0.88);
+}
+.hud-flash-active {
+    background-color: rgba(120, 74, 8, 0.82);
+    color: #fde68a;
+    border: 1px solid rgba(251, 191, 36, 0.72);
+}
+.hud-flash-torch {
+    background-color: rgba(146, 64, 14, 0.88);
+    color: #fef08a;
+    border: 1px solid rgba(253, 224, 71, 0.90);
+}
+.hud-icon-btn,
+.hud-icon-btn > button {
+    background-color: rgba(8, 13, 19, 0.72);
+    color: #f4f8fb;
+    border-radius: 999px;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.hud-icon-btn:hover,
+.hud-icon-btn > button:hover {
+    background-color: rgba(24, 38, 52, 0.86);
+}
+.hud-icon-btn:checked,
+.hud-icon-btn > button:checked {
+    background-color: rgba(45, 212, 191, 0.28);
+    color: #5eead4;
+    border-color: rgba(45, 212, 191, 0.75);
+}
+.hud-menu-btn > button {
+    background-color: rgba(8, 13, 19, 0.72);
+    color: #f4f8fb;
+    border-radius: 999px;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.hud-menu-btn > button:hover {
+    background-color: rgba(24, 38, 52, 0.86);
+}
+.hud-menu-btn > button:checked {
+    background-color: rgba(45, 212, 191, 0.28);
+    color: #5eead4;
+    border-color: rgba(45, 212, 191, 0.75);
+}
+.shutter-btn {
+    min-width: 68px;
+    min-height: 68px;
+    padding: 0;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.96);
+    color: #0b1218;
+    border: 4px solid rgba(45, 212, 191, 0.92);
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.55);
+    -gtk-icon-size: 28px;
+}
+.shutter-btn:hover {
+    background-color: #ffffff;
+}
+.shutter-btn:active {
+    background-color: #ccfbf1;
+}
+.shutter-btn:disabled {
+    opacity: 0.5;
+}
+.side-circle-btn {
+    min-width: 48px;
+    min-height: 48px;
+    padding: 0;
+    border-radius: 999px;
+    background-color: rgba(8, 13, 19, 0.78);
+    color: #f4f8fb;
+    border: 1.5px solid rgba(255, 255, 255, 0.24);
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.45);
+    -gtk-icon-size: 20px;
+}
+.side-circle-btn:hover {
+    background-color: rgba(24, 38, 52, 0.90);
+}
+.thumb-btn {
+    min-width: 52px;
+    min-height: 52px;
+    padding: 2px;
+    border-radius: 10px;
+    background-color: rgba(8, 13, 19, 0.80);
+    color: #cbd5e1;
+    border: 2px solid rgba(255, 255, 255, 0.34);
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.45);
+}
+.gps-hud-bar {
+    background-color: rgba(6, 10, 16, 0.84);
+    border-top: 2px solid rgba(45, 212, 191, 0.88);
+    padding: 7px 16px;
+}
+.gps-hud-primary {
+    color: #f8fafc;
+    font-weight: 700;
+    font-size: 15px;
+    font-feature-settings: "tnum";
+}
+.gps-hud-detail {
+    color: #cde8e5;
+    font-size: 12px;
+    font-feature-settings: "tnum";
+}
+.gps-hud-right-detail {
+    color: #b8c7d4;
+    font-size: 12px;
+    font-feature-settings: "tnum";
+}
+.gps-hud-note {
+    color: #fde68a;
+    font-weight: 700;
+    font-size: 12px;
+}
+.shutter-flash {
+    background-color: rgba(255, 255, 255, 0.82);
+}
+"""
+
+
+def read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+
+
+def detect_cameras() -> list[dict]:
+    cams: list[dict] = []
+    for node in sorted(glob.glob("/sys/class/video4linux/video*")):
+        p = Path(node)
+        if read_text(p / "index") != "0":
+            continue
+        name = read_text(p / "name") or p.name
+        dev = f"/dev/{p.name}"
+        if not os.path.exists(dev):
+            continue
+        is_rear = "FN80AF" in name.upper()
+        label = "Trasera 8 MP" if is_rear else "Frontal FHD"
+        sizes = (
+            [(3264, 2448), (2592, 1944), (1920, 1080), (1280, 720), (640, 480)]
+            if is_rear
+            else [(1280, 720), (640, 480)]
+        )
+        preview_sizes = (
+            [(1280, 720), (1920, 1080), (640, 480)]
+            if is_rear
+            else [(1280, 720), (640, 480)]
+        )
+        cams.append({
+            "dev": dev,
+            "name": name,
+            "label": label,
+            "is_rear": is_rear,
+            "sizes": sizes,
+            "preview_sizes": preview_sizes,
+        })
+
+    cams.sort(key=lambda c: (0 if c["is_rear"] else 1, c["dev"]))
+    if not cams and os.path.exists("/dev/video0"):
+        cams.append({
+            "dev": "/dev/video0",
+            "name": "video0",
+            "label": "Cámara",
+            "is_rear": True,
+            "sizes": [(1920, 1080), (1280, 720), (640, 480)],
+            "preview_sizes": [(1280, 720), (640, 480)],
+        })
+    return cams
+
+
+def get_pictures_dir() -> Path:
+    try:
+        proc = subprocess.run(
+            ["xdg-user-dir", "PICTURES"],
+            capture_output=True, text=True, timeout=2, check=False,
+            stdin=subprocess.DEVNULL,
+        )
+        out = proc.stdout.strip()
+        if out and Path(out).is_absolute():
+            return Path(out) / "F110"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return Path.home() / "Pictures" / "F110"
+
+
+def find_latest_photo(folder: Path) -> str | None:
+    if not folder.is_dir():
+        return None
+    photos = sorted(folder.glob("F110_*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return str(photos[0]) if photos else None
+
+
+def find_exiftool() -> str | None:
+    return (
+        shutil.which("exiftool")
+        or ("/usr/bin/vendor_perl/exiftool" if os.path.exists("/usr/bin/vendor_perl/exiftool") else None)
+    )
+
+
+def v4l2_get_ctrls(dev: str, names: list[str]) -> dict[str, int]:
+    try:
+        proc = subprocess.run(
+            ["v4l2-ctl", "-d", dev, f"--get-ctrl={','.join(names)}"],
+            capture_output=True, text=True, timeout=3, check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    result: dict[str, int] = {}
+    for line in proc.stdout.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        tok = v.strip().split()[0] if v.strip() else ""
+        try:
+            result[k.strip()] = int(tok)
+        except ValueError:
+            continue
+    return result
+
+
+def v4l2_set_ctrl(dev: str, ctrl: str, value: int) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            ["v4l2-ctl", "-d", dev, f"--set-ctrl={ctrl}={value}"],
+            capture_output=True, text=True, timeout=3, check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    if proc.returncode != 0:
+        return False, (proc.stderr or proc.stdout).strip() or f"Error en {ctrl}"
+    return True, ""
+
+
+def v4l2_set_ctrls(dev: str, ctrls: dict[str, int]) -> bool:
+    if not ctrls:
+        return True
+    spec = ",".join(f"{k}={v}" for k, v in ctrls.items())
+    try:
+        proc = subprocess.run(
+            ["v4l2-ctl", "-d", dev, f"--set-ctrl={spec}"],
+            capture_output=True, text=True, timeout=4, check=False,
+            stdin=subprocess.DEVNULL,
+        )
+        if proc.returncode == 0:
+            return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    ok_all = True
+    for k, v in ctrls.items():
+        ok, _ = v4l2_set_ctrl(dev, k, v)
+        ok_all = ok_all and ok
+    return ok_all
+
+
+def _parse_gps_tpv_sky(st: dict, msg: dict) -> bool:
+    cls = msg.get("class")
+    if cls == "DEVICES":
+        devs = msg.get("devices") or []
+        if devs:
+            st["device"] = devs[0].get("path", "")
+            st["driver"] = devs[0].get("driver", "")
+        else:
+            st["device"] = ""
+            st["driver"] = ""
+            st["mode"] = 0
+        return True
+    if cls == "DEVICE":
+        if msg.get("activated"):
+            st["device"] = msg.get("path", "")
+            st["driver"] = msg.get("driver", "")
+        else:
+            st["device"] = ""
+            st["driver"] = ""
+            st["mode"] = 0
+        return True
+    if cls == "TPV":
+        st["mode"] = int(msg.get("mode", 0) or 0)
+        st["lat"] = msg.get("lat")
+        st["lon"] = msg.get("lon")
+        alt = msg.get("altMSL")
+        if alt is None:
+            alt = msg.get("alt")
+        st["alt"] = alt
+        eph = msg.get("eph")
+        if not isinstance(eph, (int, float)):
+            epx = msg.get("epx")
+            epy = msg.get("epy")
+            if isinstance(epx, (int, float)) and isinstance(epy, (int, float)):
+                eph = max(float(epx), float(epy))
+            else:
+                eph = None
+        st["eph"] = float(eph) if isinstance(eph, (int, float)) else None
+        speed = msg.get("speed")
+        st["speed_kmh"] = speed * 3.6 if isinstance(speed, (int, float)) else None
+        track = msg.get("track")
+        st["track"] = float(track) if isinstance(track, (int, float)) else None
+        st["time"] = msg.get("time", "")
+        if msg.get("device"):
+            st["device"] = msg["device"]
+        return True
+    if cls == "SKY":
+        if "uSat" in msg:
+            st["uSat"] = int(msg["uSat"] or 0)
+        if "nSat" in msg:
+            st["nSat"] = int(msg["nSat"] or 0)
+        elif isinstance(msg.get("satellites"), list):
+            sats = msg["satellites"]
+            st["nSat"] = len(sats)
+            st["uSat"] = sum(1 for s in sats if s.get("used"))
+        if isinstance(msg.get("hdop"), (int, float)):
+            st["hdop"] = float(msg["hdop"])
+        return True
+    return False
+
+
+def build_gps_bar_text(gps_state: dict, note: str, now_local: datetime) -> dict:
+    mode = int(gps_state.get("mode", 0) or 0)
+    lat = gps_state.get("lat")
+    lon = gps_state.get("lon")
+    has_fix = mode >= 2 and isinstance(lat, (int, float)) and isinstance(lon, (int, float))
+
+    if has_fix:
+        left_primary = f"LAT {lat:.6f}°    LON {lon:.6f}°"
+        parts: list[str] = []
+        alt = gps_state.get("alt")
+        if isinstance(alt, (int, float)):
+            parts.append(f"Alt {alt:.1f} m MSL")
+        hdop = gps_state.get("hdop")
+        if isinstance(hdop, (int, float)):
+            parts.append(f"HDOP {hdop:.2f}")
+        eph = gps_state.get("eph")
+        if isinstance(eph, (int, float)):
+            parts.append(f"±{eph:.1f} m")
+        fix_lbl = "Fix 3D" if mode >= 3 else "Fix 2D"
+        u_sat = int(gps_state.get("uSat", 0) or 0)
+        n_sat = int(gps_state.get("nSat", 0) or 0)
+        sat_str = f"{u_sat}/{n_sat} sat" if n_sat > 0 else f"{u_sat} sat"
+        parts.append(f"{fix_lbl} ({sat_str})")
+        spd = gps_state.get("speed_kmh")
+        if isinstance(spd, (int, float)):
+            parts.append(f"{spd:.1f} km/h")
+        trk = gps_state.get("track")
+        if isinstance(trk, (int, float)):
+            parts.append(f"Rumbo {trk:.0f}°")
+        left_detail = "  ·  ".join(parts)
+    else:
+        left_primary = "GPS SIN FIX"
+        u_sat = int(gps_state.get("uSat", 0) or 0)
+        n_sat = int(gps_state.get("nSat", 0) or 0)
+        if n_sat > 0:
+            left_detail = f"Buscando señal satelital ({u_sat}/{n_sat} sat)"
+        elif not gps_state.get("connected"):
+            left_detail = "gpsd no disponible"
+        else:
+            left_detail = "Sin señal satelital"
+
+    right_primary = now_local.strftime("%Y-%m-%d   %H:%M:%S")
+    t_str = gps_state.get("time") or ""
+    utc_hms = ""
+    if t_str:
+        try:
+            dt_utc = datetime.fromisoformat(t_str.replace("Z", "+00:00")).astimezone(timezone.utc)
+            utc_hms = dt_utc.strftime("%H:%M:%S")
+        except ValueError:
+            utc_hms = ""
+    if not utc_hms:
+        utc_hms = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    right_detail = f"UTC {utc_hms}  ·  Getac F110G4"
+
+    note_clean = note.strip()
+    return {
+        "has_fix": has_fix,
+        "left_primary": left_primary,
+        "left_detail": left_detail,
+        "right_primary": right_primary,
+        "right_detail": right_detail,
+        "note": f"Nota: {note_clean}" if note_clean else "",
+    }
+
+
+def _make_pango_layout(
+    ctx: cairo.Context,
+    text: str,
+    font_desc_str: str,
+    max_width_px: int,
+    align: Pango.Alignment = Pango.Alignment.LEFT,
+) -> tuple[Pango.Layout, int, int]:
+    layout = PangoCairo.create_layout(ctx)
+    layout.set_font_description(Pango.FontDescription(font_desc_str))
+    layout.set_width(max(60, max_width_px) * Pango.SCALE)
+    layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+    layout.set_alignment(align)
+    layout.set_text(text, -1)
+    tw, th = layout.get_pixel_size()
+    return layout, tw, th
+
+
+def render_gps_bar_on_surface(surface: cairo.ImageSurface, bar: dict) -> None:
+    width = surface.get_width()
+    height = surface.get_height()
+    ctx = cairo.Context(surface)
+
+    primary_px = max(18, int(round(width * 0.025)))
+    detail_px = max(14, int(round(width * 0.0175)))
+    note_px = max(13, int(round(width * 0.016)))
+    pad_x = max(18, int(round(width * 0.02)))
+    pad_y = max(12, int(round(primary_px * 0.42)))
+    line_gap = max(4, int(round(detail_px * 0.28)))
+    accent_h = max(2.5, width * 0.0018)
+    inner_w = width - 2 * pad_x
+
+    wide = width >= 900
+    left_w = int(inner_w * 0.68) if wide else inner_w
+    right_w = int(inner_w * 0.30)
+
+    lp_layout, _, lp_h = _make_pango_layout(ctx, bar["left_primary"], f"Sans Bold {primary_px}px", left_w)
+    ld_layout, _, ld_h = _make_pango_layout(ctx, bar["left_detail"], f"Sans {detail_px}px", left_w)
+    if wide:
+        rp_layout, _, rp_h = _make_pango_layout(
+            ctx, bar["right_primary"], f"Sans Bold {primary_px}px", right_w, Pango.Alignment.RIGHT
+        )
+        rd_layout, _, rd_h = _make_pango_layout(
+            ctx, bar["right_detail"], f"Sans {detail_px}px", right_w, Pango.Alignment.RIGHT
+        )
+        left_h = lp_h + line_gap + ld_h
+        right_h = rp_h + line_gap + rd_h
+        body_h = max(left_h, right_h)
+    else:
+        rp_layout, _, rp_h = _make_pango_layout(
+            ctx, f"{bar['right_primary']}  ·  {bar['right_detail']}", f"Sans {detail_px}px", inner_w
+        )
+        rd_layout, rd_h = None, 0
+        body_h = lp_h + line_gap + ld_h + line_gap + rp_h
+
+    note_layout = None
+    content_h = body_h
+    if bar["note"]:
+        note_layout, _, note_h = _make_pango_layout(ctx, bar["note"], f"Sans Bold {note_px}px", inner_w)
+        content_h += line_gap + note_h
+
+    bar_h = content_h + 2 * pad_y
+    bar_y = max(0, height - bar_h)
+
+    ctx.rectangle(0, bar_y, width, bar_h)
+    ctx.set_source_rgba(0.03, 0.05, 0.08, 0.82)
+    ctx.fill()
+
+    ctx.rectangle(0, bar_y, width, accent_h)
+    ctx.set_source_rgba(0.18, 0.83, 0.75, 0.88)
+    ctx.fill()
+
+    y_top = bar_y + pad_y
+    ctx.move_to(pad_x, y_top)
+    ctx.set_source_rgba(0.98, 0.99, 1.0, 1.0)
+    PangoCairo.show_layout(ctx, lp_layout)
+
+    ctx.move_to(pad_x, y_top + lp_h + line_gap)
+    ctx.set_source_rgba(0.804, 0.910, 0.898, 1.0)
+    PangoCairo.show_layout(ctx, ld_layout)
+
+    if wide:
+        rx = width - pad_x - right_w
+        ctx.move_to(rx, y_top)
+        ctx.set_source_rgba(0.98, 0.99, 1.0, 1.0)
+        PangoCairo.show_layout(ctx, rp_layout)
+        if rd_layout is not None:
+            ctx.move_to(rx, y_top + rp_h + line_gap)
+            ctx.set_source_rgba(0.722, 0.780, 0.831, 1.0)
+            PangoCairo.show_layout(ctx, rd_layout)
+    else:
+        ctx.move_to(pad_x, y_top + lp_h + line_gap + ld_h + line_gap)
+        ctx.set_source_rgba(0.722, 0.780, 0.831, 1.0)
+        PangoCairo.show_layout(ctx, rp_layout)
+
+    if note_layout is not None:
+        ctx.move_to(pad_x, y_top + body_h + line_gap)
+        ctx.set_source_rgba(0.99, 0.91, 0.65, 1.0)
+        PangoCairo.show_layout(ctx, note_layout)
+
+
+def capture_frame_ffmpeg(
+    dev: str,
+    sizes: list[tuple[int, int]],
+    enhance_filter: str = "",
+    active_roi: tuple[float, float] | None = None,
+    multiframe: bool = False,
+    video_dir: int = 0,
+) -> tuple[bool, bytearray | None, int, int, str]:
+    last_err = ""
+    if multiframe:
+        # 5-frame temporal average reduces sensor noise in dim light while preserving 8 MP detail
+        base_vf = r"select=gte(n\,10),tmix=frames=5:weights='1 1 1 1 1'"
+        mf_enhance = enhance_filter or "unsharp=5:5:0.65:5:5:0.0"
+        if "hqdn3d" in mf_enhance:
+            mf_enhance = "unsharp=5:5:0.65:5:5:0.0"
+        vf = f"{base_vf},{mf_enhance}"
+    else:
+        vf = rf"select=gte(n\,16),{enhance_filter}" if enhance_filter else r"select=gte(n\,16)"
+    rot_vf = camera_ffmpeg_rotate_filter(video_dir)
+    if rot_vf:
+        vf = f"{vf},{rot_vf}"
+
+    swap = (int(video_dir) % 2) == 1
+    for w, h in sizes:
+        out_w, out_h = (h, w) if swap else (w, h)
+        expected = out_w * out_h * 4
+        cmd = [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "v4l2", "-input_format", "mjpeg", "-video_size", f"{w}x{h}",
+            "-i", dev, "-vf", vf, "-frames:v", "1",
+            "-f", "rawvideo", "-pix_fmt", "bgr0", "pipe:1",
+        ]
+        reapply_timer: threading.Timer | None = None
+        if active_roi is not None:
+            nx, ny = active_roi
+            reapply_timer = threading.Timer(0.28, lambda: rtk_set_roi(dev, nx, ny))
+            reapply_timer.daemon = True
+            reapply_timer.start()
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, timeout=22, check=False,
+                stdin=subprocess.DEVNULL,
+            )
+            if proc.returncode == 0 and len(proc.stdout) == expected:
+                return True, bytearray(proc.stdout), out_w, out_h, ""
+            last_err = proc.stderr.decode("utf-8", errors="ignore").strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            last_err = str(exc)
+        finally:
+            if reapply_timer is not None:
+                reapply_timer.cancel()
+    return False, None, 0, 0, last_err or "No se pudo capturar desde la cámara."
+
+
+def encode_bgr0_to_jpeg(buf: bytearray, w: int, h: int, out_jpg: str) -> tuple[bool, str]:
+    cmd = [
+        "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "bgr0", "-video_size", f"{w}x{h}",
+        "-i", "pipe:0", "-frames:v", "1", "-q:v", "2", "-qmin", "2", "-qmax", "2",
+        out_jpg,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd, input=buf, capture_output=True, timeout=12, check=False,
+        )
+        if proc.returncode == 0 and os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
+            return True, ""
+        return False, proc.stderr.decode("utf-8", errors="ignore").strip() or "Error guardando JPEG final"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+
+def embed_exif_gps(jpg_path: str, gps_state: dict, note: str, now_local: datetime) -> tuple[bool, str]:
+    exiftool_bin = find_exiftool()
+    if not exiftool_bin:
+        return False, "exiftool no está instalado"
+
+    args = [
+        exiftool_bin, "-overwrite_original", "-q", "-q",
+        "-Make=Getac",
+        "-Model=F110G4",
+        f"-DateTimeOriginal={now_local.strftime('%Y:%m:%d %H:%M:%S')}",
+        f"-CreateDate={now_local.strftime('%Y:%m:%d %H:%M:%S')}",
+    ]
+    note_clean = note.strip()
+    if note_clean:
+        args.append(f"-ImageDescription={note_clean}")
+
+    mode = int(gps_state.get("mode", 0) or 0)
+    lat = gps_state.get("lat")
+    lon = gps_state.get("lon")
+    if mode >= 2 and isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+        args.extend([
+            f"-GPSLatitude={abs(lat):.8f}",
+            f"-GPSLatitudeRef={'N' if lat >= 0 else 'S'}",
+            f"-GPSLongitude={abs(lon):.8f}",
+            f"-GPSLongitudeRef={'E' if lon >= 0 else 'W'}",
+        ])
+        alt = gps_state.get("alt")
+        if isinstance(alt, (int, float)):
+            args.extend([
+                f"-GPSAltitude={abs(alt):.2f}",
+                f"-GPSAltitudeRef={'0' if alt >= 0 else '1'}",
+            ])
+        hdop = gps_state.get("hdop")
+        if isinstance(hdop, (int, float)):
+            args.append(f"-GPSDOP={hdop:.2f}")
+        t_str = gps_state.get("time") or ""
+        if t_str:
+            try:
+                dt_utc = datetime.fromisoformat(t_str.replace("Z", "+00:00")).astimezone(timezone.utc)
+                args.extend([
+                    f"-GPSDateStamp={dt_utc.strftime('%Y:%m:%d')}",
+                    f"-GPSTimeStamp={dt_utc.strftime('%H:%M:%S')}",
+                ])
+            except ValueError:
+                pass
+    args.append(jpg_path)
+
+    try:
+        proc = subprocess.run(
+            args, capture_output=True, text=True, timeout=8, check=False,
+            stdin=subprocess.DEVNULL,
+        )
+        if proc.returncode != 0:
+            return False, (proc.stderr or proc.stdout).strip()
+        return True, ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+
+def capture_gps_photo(
+    cam: dict,
+    gps_state: dict,
+    out_path: str,
+    watermark: bool = True,
+    note: str = "",
+    enhance_filter: str = ENHANCE_CHOICES[2][1],
+    active_roi: tuple[float, float] | None = None,
+    flash_mode: str = "off",
+    multiframe: bool = False,
+    video_dir: int = 0,
+) -> tuple[bool, str, bool]:
+    now_local = datetime.now()
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    bar = build_gps_bar_text(gps_state, note, now_local)
+    has_fix = bar["has_fix"]
+
+    use_flash_pulse = False
+    is_rear = bool(cam.get("is_rear"))
+    if is_rear and flash_available():
+        if flash_mode == "on":
+            use_flash_pulse = True
+        elif flash_mode == "auto":
+            lux = read_ambient_lux()
+            if lux is not None and lux < AUTO_FLASH_LUX_THRESHOLD:
+                use_flash_pulse = True
+
+    try:
+        if use_flash_pulse:
+            flash_set_level(FLASH_LEVEL_CAPTURE)
+            time.sleep(0.22)
+        if is_rear and active_roi is not None:
+            rtk_wait_3a_ready(cam["dev"], timeout_s=0.65)
+        ok, buf, w, h, err = capture_frame_ffmpeg(
+            cam["dev"],
+            cam["sizes"],
+            enhance_filter=enhance_filter,
+            active_roi=active_roi,
+            multiframe=multiframe,
+            video_dir=video_dir,
+        )
+    finally:
+        if use_flash_pulse:
+            flash_set_level(FLASH_LEVEL_TORCH if flash_mode == "torch" else 0)
+    if not ok or buf is None:
+        return False, err, has_fix
+
+    if watermark:
+        surface = cairo.ImageSurface.create_for_data(buf, cairo.FORMAT_RGB24, w, h, w * 4)
+        render_gps_bar_on_surface(surface, bar)
+        surface.flush()
+    ok_jpg, err_jpg = encode_bgr0_to_jpeg(buf, w, h, str(out_p))
+    if not ok_jpg:
+        return False, err_jpg, has_fix
+
+    ok_exif, err_exif = embed_exif_gps(str(out_p), gps_state, note, now_local)
+    if not ok_exif and err_exif:
+        return True, f"Guardada (aviso EXIF: {err_exif})", has_fix
+    return True, str(out_p), has_fix
+
+
+def load_square_thumbnail(path: str, size: int = 48) -> Gdk.Texture | None:
+    """Load a center-cropped square Gdk.Texture strictly bounded to size x size px."""
+    try:
+        pb = GdkPixbuf.Pixbuf.new_from_file(path)
+        w, h = pb.get_width(), pb.get_height()
+        if w <= 0 or h <= 0:
+            return None
+        side = min(w, h)
+        x = (w - side) // 2
+        y = (h - side) // 2
+        cropped = pb.new_subpixbuf(x, y, side, side)
+        scaled = cropped.scale_simple(size, size, GdkPixbuf.InterpType.BILINEAR)
+        if scaled is None:
+            return None
+        ok, png_bytes = scaled.save_to_bufferv("png", [], [])
+        if not ok:
+            return None
+        return Gdk.Texture.new_from_bytes(GLib.Bytes.new(png_bytes))
+    except Exception:
+        return None
+
+
+class F110CameraWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application) -> None:
+        super().__init__(application=app, title=APP_TITLE)
+        self.add_css_class("f110-cam-win")
+        self.set_default_size(1366, 768)
+        self.set_size_request(480, 360)
+
+        self._cameras = detect_cameras()
+        self._active_cam_idx = 0
+        self._pipeline: Gst.Pipeline | None = None
+        self._pipeline_attempt = 0
+        self._stop_event = threading.Event()
+        self._capturing = False
+        self._syncing = False
+        self._watermark_enabled = True
+        self._enhance_idx = 2  # Media (Recomendada)
+        self._scene_idx = 0    # Estándar
+        self._flash_mode_idx = 0  # off
+        self._screen_transform = 0
+        self._display_sub_id = 0
+        self._dbus_conn: Gio.DBusConnection | None = None
+        self._active_roi: tuple[float, float] | None = None
+        self._reticle_xy: tuple[float, float] | None = None
+        self._reticle_locked = False
+        self._reticle_timer_lock = 0
+        self._reticle_timer_hide = 0
+        self._note_text = ""
+        self._opened_at = time.monotonic()
+        self._last_photo_path: str | None = find_latest_photo(get_pictures_dir())
+        self._gps_state: dict = {
+            "connected": False, "device": "", "driver": "",
+            "mode": 0, "uSat": 0, "nSat": 0,
+            "lat": None, "lon": None, "alt": None,
+            "hdop": None, "eph": None, "speed_kmh": None, "track": None, "time": "",
+        }
+
+        self._toast_overlay = Adw.ToastOverlay()
+        self.set_content(self._toast_overlay)
+
+        self._overlay = Gtk.Overlay()
+        self._toast_overlay.set_child(self._overlay)
+
+        # Full-screen viewfinder picture
+        self._picture = Gtk.Picture()
+        self._picture.set_hexpand(True)
+        self._picture.set_vexpand(True)
+        self._picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+        self._picture.set_can_shrink(True)
+        tap_ctrl = Gtk.GestureClick.new()
+        tap_ctrl.set_button(0)
+        tap_ctrl.connect("pressed", self._on_viewfinder_tap)
+        self._picture.add_controller(tap_ctrl)
+        self._overlay.set_child(self._picture)
+
+        # Touch-to-focus reticle overlay (non-interactive)
+        self._reticle_area = Gtk.DrawingArea()
+        self._reticle_area.set_can_target(False)
+        self._reticle_area.set_hexpand(True)
+        self._reticle_area.set_vexpand(True)
+        self._reticle_area.set_draw_func(self._draw_reticle)
+        self._overlay.add_overlay(self._reticle_area)
+
+        # Shutter flash overlay
+        self._flash_box = Gtk.Box()
+        self._flash_box.add_css_class("shutter-flash")
+        self._flash_box.set_can_target(False)
+        self._flash_box.set_visible(False)
+        self._overlay.add_overlay(self._flash_box)
+
+        self._build_top_bar()
+        self._build_bottom_hud()
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctrl)
+
+        self.connect("close-request", self._on_close_request)
+
+        self._update_camera_ui()
+        self._update_gps_hud()
+        self._update_thumbnail()
+        self._clock_id = GLib.timeout_add_seconds(1, self._on_clock_tick)
+
+        self._screen_transform = get_mutter_display_transform()
+        try:
+            self._dbus_conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            self._display_sub_id = self._dbus_conn.signal_subscribe(
+                "org.gnome.Mutter.DisplayConfig",
+                "org.gnome.Mutter.DisplayConfig",
+                "MonitorsChanged",
+                "/org/gnome/Mutter/DisplayConfig",
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_monitors_changed,
+            )
+        except Exception:
+            self._dbus_conn = None
+            self._display_sub_id = 0
+        cam0 = self._get_active_cam()
+        if cam0 and cam0.get("is_rear"):
+            apply_rear_isp_profile(cam0["dev"], SCENE_MODES[self._scene_idx][2])
+        self._gps_thread = threading.Thread(
+            target=self._gps_reader_loop, daemon=True, name="f110cam-gpsd"
+        )
+        self._gps_thread.start()
+        self._start_viewfinder()
+
+    def _build_top_bar(self) -> None:
+        handle = Gtk.WindowHandle()
+        handle.set_valign(Gtk.Align.START)
+        handle.set_halign(Gtk.Align.FILL)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        top.set_margin_top(10)
+        top.set_margin_start(12)
+        top.set_margin_end(12)
+        handle.set_child(top)
+
+        self._lbl_cam_pill = Gtk.Label(label="Sin cámara")
+        self._lbl_cam_pill.add_css_class("hud-pill")
+        top.append(self._lbl_cam_pill)
+
+        self._lbl_gps_badge = Gtk.Label(label="● Sin fix GPS")
+        self._lbl_gps_badge.add_css_class("hud-pill")
+        self._lbl_gps_badge.add_css_class("hud-pill-off")
+        top.append(self._lbl_gps_badge)
+
+        self._btn_auto_af = Gtk.Button(label="Auto AF")
+        self._btn_auto_af.add_css_class("hud-pill")
+        self._btn_auto_af.set_tooltip_text("Volver a enfoque y exposición automáticos")
+        self._btn_auto_af.set_visible(False)
+        self._btn_auto_af.connect("clicked", self._on_clear_roi)
+        top.append(self._btn_auto_af)
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        top.append(spacer)
+
+        # Flash LED cycle button (rear camera only)
+        self._btn_flash = Gtk.Button(label=FLASH_MODES[0][1])
+        self._btn_flash.set_tooltip_text("Modo de Flash LED trasero (Off / Auto / Flash / Linterna)")
+        self._btn_flash.add_css_class("hud-flash-btn")
+        self._btn_flash.set_valign(Gtk.Align.CENTER)
+        self._btn_flash.connect("clicked", self._on_cycle_flash)
+        top.append(self._btn_flash)
+
+        # Note popover button
+        self._btn_note = Gtk.MenuButton()
+        self._btn_note.set_icon_name("document-edit-symbolic")
+        self._btn_note.set_tooltip_text("Nota o etiqueta del punto")
+        self._btn_note.add_css_class("hud-menu-btn")
+        self._btn_note.set_valign(Gtk.Align.CENTER)
+        self._btn_note.set_popover(self._build_note_popover())
+        top.append(self._btn_note)
+
+        # Watermark toggle button
+        self._btn_wm = Gtk.ToggleButton(label="GPS")
+        self._btn_wm.set_active(True)
+        self._btn_wm.set_tooltip_text("Estampar barra de telemetría GPS en la foto")
+        self._btn_wm.add_css_class("hud-icon-btn")
+        self._btn_wm.set_valign(Gtk.Align.CENTER)
+        self._btn_wm.set_size_request(58, 44)
+        self._btn_wm.connect("toggled", self._on_wm_toggled)
+        top.append(self._btn_wm)
+
+        # V4L2 camera controls popover button
+        self._btn_ctrl = Gtk.MenuButton()
+        self._btn_ctrl.set_icon_name("emblem-system-symbolic")
+        self._btn_ctrl.set_tooltip_text("Controles de cámara (enfoque, anti-parpadeo, contraluz)")
+        self._btn_ctrl.add_css_class("hud-menu-btn")
+        self._btn_ctrl.set_valign(Gtk.Align.CENTER)
+        self._btn_ctrl.set_popover(self._build_ctrl_popover())
+        top.append(self._btn_ctrl)
+
+        # Fullscreen toggle
+        self._btn_fs = Gtk.ToggleButton()
+        self._btn_fs.set_icon_name("view-fullscreen-symbolic")
+        self._btn_fs.set_tooltip_text("Pantalla completa")
+        self._btn_fs.add_css_class("hud-icon-btn")
+        self._btn_fs.set_valign(Gtk.Align.CENTER)
+        self._btn_fs.connect("toggled", self._on_fullscreen_toggled)
+        top.append(self._btn_fs)
+
+        # Close button (helpful when fullscreen on tablet)
+        btn_close = Gtk.Button()
+        btn_close.set_icon_name("window-close-symbolic")
+        btn_close.set_tooltip_text("Cerrar F110 Camera")
+        btn_close.add_css_class("hud-icon-btn")
+        btn_close.set_valign(Gtk.Align.CENTER)
+        btn_close.connect("clicked", lambda _b: self.close())
+        top.append(btn_close)
+
+        self._overlay.add_overlay(handle)
+
+    def _build_note_popover(self) -> Gtk.Popover:
+        pop = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(10)
+        box.set_margin_bottom(10)
+        box.set_margin_start(10)
+        box.set_margin_end(10)
+        box.set_size_request(280, -1)
+
+        title = Gtk.Label(label="Nota en la foto (opcional)", xalign=0.0)
+        title.add_css_class("heading")
+        box.append(title)
+
+        self._entry_note = Gtk.Entry()
+        self._entry_note.set_placeholder_text("Ej: Punto 12 - Acceso norte")
+        self._entry_note.connect("changed", self._on_note_changed)
+        box.append(self._entry_note)
+
+        btn_clear = Gtk.Button(label="Limpiar nota")
+        btn_clear.connect("clicked", lambda _b: self._entry_note.set_text(""))
+        box.append(btn_clear)
+
+        pop.set_child(box)
+        return pop
+
+    def _build_ctrl_popover(self) -> Gtk.Popover:
+        pop = Gtk.Popover()
+        pop.connect("show", lambda _p: self._refresh_v4l2_ctrls())
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_max_content_height(520)
+        scroll.set_propagate_natural_height(True)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+        box.set_size_request(290, -1)
+
+        title = Gtk.Label(label="Controles del sensor (V4L2 / Realtek)", xalign=0.0)
+        title.add_css_class("heading")
+        box.append(title)
+
+        # Scene / Light mode preset
+        sc_lbl = Gtk.Label(label="Modo de luz / escena", xalign=0.0)
+        box.append(sc_lbl)
+        self._dd_scene = Gtk.DropDown.new_from_strings([lbl for _, lbl, _, _ in SCENE_MODES])
+        self._dd_scene.set_selected(self._scene_idx)
+        self._dd_scene.connect("notify::selected", self._on_scene_changed)
+        box.append(self._dd_scene)
+
+        # Hardware ISO (Realtek UVC Unit 6, sel 9)
+        iso_lbl = Gtk.Label(label="Sensibilidad ISO (Hardware)", xalign=0.0)
+        box.append(iso_lbl)
+        self._dd_iso = Gtk.DropDown.new_from_strings([lbl for lbl, _ in ISO_CHOICES])
+        self._dd_iso.set_selected(0)  # Auto
+        self._dd_iso.connect("notify::selected", self._on_iso_changed)
+        box.append(self._dd_iso)
+
+        # Hardware EV compensation (Realtek UVC Unit 6, sel 2)
+        ev_lbl = Gtk.Label(label="Exposición EV (Hardware)", xalign=0.0)
+        box.append(ev_lbl)
+        self._dd_ev = Gtk.DropDown.new_from_strings([lbl for lbl, _ in EV_CHOICES])
+        self._dd_ev.set_selected(3)  # 0 (Auto)
+        self._dd_ev.connect("notify::selected", self._on_ev_changed)
+        box.append(self._dd_ev)
+
+        # Autofocus row
+        af_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        af_lbl = Gtk.Label(label="Autoenfoque continuo", xalign=0.0)
+        af_lbl.set_hexpand(True)
+        self._sw_af = Gtk.Switch()
+        self._sw_af.set_valign(Gtk.Align.CENTER)
+        self._sw_af.connect("notify::active", self._on_af_toggled)
+        af_row.append(af_lbl)
+        af_row.append(self._sw_af)
+        box.append(af_row)
+
+        # Manual focus scale
+        f_lbl = Gtk.Label(label="Enfoque manual (0 – 1023)", xalign=0.0)
+        box.append(f_lbl)
+        self._scale_focus = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1023, 1)
+        self._scale_focus.set_draw_value(True)
+        self._scale_focus.connect("value-changed", self._on_focus_changed)
+        box.append(self._scale_focus)
+
+        # Anti-flicker
+        fl_lbl = Gtk.Label(label="Anti-parpadeo", xalign=0.0)
+        box.append(fl_lbl)
+        self._dd_freq = Gtk.DropDown.new_from_strings([lbl for lbl, _ in POWER_LINE_CHOICES])
+        self._dd_freq.connect("notify::selected", self._on_freq_changed)
+        box.append(self._dd_freq)
+
+        # Backlight compensation
+        bl_lbl = Gtk.Label(label="Compensación de contraluz", xalign=0.0)
+        box.append(bl_lbl)
+        self._dd_blc = Gtk.DropDown.new_from_strings(["0 (Normal)", "1 (Media)", "2 (Alta)"])
+        self._dd_blc.connect("notify::selected", self._on_blc_changed)
+        box.append(self._dd_blc)
+
+        # Real open-source denoise + unsharp enhancement
+        en_lbl = Gtk.Label(label="Mejora de imagen (Ruido / Nitidez)", xalign=0.0)
+        box.append(en_lbl)
+        self._dd_enhance = Gtk.DropDown.new_from_strings([lbl for lbl, _ in ENHANCE_CHOICES])
+        self._dd_enhance.set_selected(self._enhance_idx)
+        self._dd_enhance.connect("notify::selected", self._on_enhance_changed)
+        box.append(self._dd_enhance)
+
+        scroll.set_child(box)
+        pop.set_child(scroll)
+        return pop
+
+    def _build_bottom_hud(self) -> None:
+        bottom = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        bottom.set_valign(Gtk.Align.END)
+        bottom.set_halign(Gtk.Align.FILL)
+
+        # Controls row above telemetry bar
+        ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+        ctrl_row.set_halign(Gtk.Align.CENTER)
+        ctrl_row.set_margin_bottom(10)
+
+        # Left: thumbnail + folder button
+        left_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        left_box.set_valign(Gtk.Align.CENTER)
+
+        self._btn_thumb = Gtk.Button()
+        self._btn_thumb.add_css_class("thumb-btn")
+        self._btn_thumb.set_size_request(52, 52)
+        self._btn_thumb.set_halign(Gtk.Align.CENTER)
+        self._btn_thumb.set_valign(Gtk.Align.CENTER)
+        self._btn_thumb.set_tooltip_text("Ver última foto")
+        self._thumb_img = Gtk.Image.new_from_icon_name("image-x-generic-symbolic")
+        self._thumb_img.set_pixel_size(46)
+        self._btn_thumb.set_child(self._thumb_img)
+        self._btn_thumb.connect("clicked", self._on_open_last_photo)
+        left_box.append(self._btn_thumb)
+
+        btn_folder = Gtk.Button()
+        btn_folder.set_icon_name("folder-open-symbolic")
+        btn_folder.set_tooltip_text("Abrir carpeta F110")
+        btn_folder.add_css_class("side-circle-btn")
+        btn_folder.set_valign(Gtk.Align.CENTER)
+        btn_folder.connect("clicked", self._on_open_folder)
+        left_box.append(btn_folder)
+        ctrl_row.append(left_box)
+
+        # Center: Shutter button
+        self._btn_shutter = Gtk.Button()
+        self._btn_shutter.set_icon_name("camera-photo-symbolic")
+        self._btn_shutter.set_tooltip_text("Tomar foto con GPS (Espacio / botón 3 puntos)")
+        self._btn_shutter.add_css_class("shutter-btn")
+        self._btn_shutter.set_valign(Gtk.Align.CENTER)
+        self._btn_shutter.set_sensitive(bool(self._cameras))
+        self._btn_shutter.connect("clicked", lambda _b: self.trigger_capture())
+        ctrl_row.append(self._btn_shutter)
+
+        # Right: Switch camera button
+        self._btn_switch = Gtk.Button()
+        self._btn_switch.set_icon_name("object-flip-horizontal-symbolic")
+        self._btn_switch.set_tooltip_text("Cambiar cámara trasera / frontal")
+        self._btn_switch.add_css_class("side-circle-btn")
+        self._btn_switch.set_valign(Gtk.Align.CENTER)
+        self._btn_switch.set_sensitive(len(self._cameras) > 1)
+        self._btn_switch.connect("clicked", self._on_switch_camera)
+        ctrl_row.append(self._btn_switch)
+
+        bottom.append(ctrl_row)
+
+        # Full-width live GPS Telemetry HUD bar
+        hud_bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        hud_bar.add_css_class("gps-hud-bar")
+        hud_bar.set_hexpand(True)
+
+        cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        cols.set_hexpand(True)
+
+        left_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        left_col.set_hexpand(True)
+        self._hud_lp = Gtk.Label(label="GPS SIN FIX", xalign=0.0)
+        self._hud_lp.add_css_class("gps-hud-primary")
+        self._hud_ld = Gtk.Label(label="Sin señal satelital", xalign=0.0)
+        self._hud_ld.add_css_class("gps-hud-detail")
+        self._hud_ld.set_ellipsize(3)  # Pango.EllipsizeMode.END
+        left_col.append(self._hud_lp)
+        left_col.append(self._hud_ld)
+
+        right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self._hud_rp = Gtk.Label(label="", xalign=1.0)
+        self._hud_rp.add_css_class("gps-hud-primary")
+        self._hud_rd = Gtk.Label(label="", xalign=1.0)
+        self._hud_rd.add_css_class("gps-hud-right-detail")
+        right_col.append(self._hud_rp)
+        right_col.append(self._hud_rd)
+
+        cols.append(left_col)
+        cols.append(right_col)
+        hud_bar.append(cols)
+
+        self._hud_note = Gtk.Label(label="", xalign=0.0)
+        self._hud_note.add_css_class("gps-hud-note")
+        self._hud_note.set_visible(False)
+        hud_bar.append(self._hud_note)
+
+        self._hud_bar = hud_bar
+        bottom.append(hud_bar)
+        self._overlay.add_overlay(bottom)
+
+    def _toast(self, message: str, timeout: int = 2) -> None:
+        toast = Adw.Toast.new(message)
+        toast.set_timeout(timeout)
+        self._toast_overlay.add_toast(toast)
+
+    def _get_active_cam(self) -> dict | None:
+        if 0 <= self._active_cam_idx < len(self._cameras):
+            return self._cameras[self._active_cam_idx]
+        return None
+
+    def _update_flash_ui(self) -> None:
+        cam = self._get_active_cam()
+        show = bool(cam and cam.get("is_rear") and flash_available())
+        self._btn_flash.set_visible(show)
+        mode_key, mode_lbl, _ = FLASH_MODES[self._flash_mode_idx]
+        self._btn_flash.set_label(mode_lbl)
+        for cls in ("hud-flash-active", "hud-flash-torch"):
+            self._btn_flash.remove_css_class(cls)
+        if mode_key in ("auto", "on"):
+            self._btn_flash.add_css_class("hud-flash-active")
+        elif mode_key == "torch":
+            self._btn_flash.add_css_class("hud-flash-torch")
+
+    def _on_cycle_flash(self, _btn: Gtk.Button) -> None:
+        if not flash_available():
+            self._toast("Flash LED no disponible", timeout=2)
+            return
+        self._flash_mode_idx = (self._flash_mode_idx + 1) % len(FLASH_MODES)
+        mode_key, mode_lbl, _ = FLASH_MODES[self._flash_mode_idx]
+        if mode_key == "torch":
+            flash_set_level(FLASH_LEVEL_TORCH)
+        else:
+            flash_off()
+        self._update_flash_ui()
+        self._toast(mode_lbl, timeout=2)
+
+    def _update_camera_ui(self) -> None:
+        cam = self._get_active_cam()
+        if cam:
+            self._lbl_cam_pill.set_text(cam["label"])
+        else:
+            self._lbl_cam_pill.set_text("Sin cámara")
+        self._update_flash_ui()
+
+    def _on_monitors_changed(self, _conn, _sender, _path, _iface, _signal, _params) -> None:
+        new_tf = get_mutter_display_transform()
+        if new_tf == self._screen_transform:
+            return
+        old_tf = self._screen_transform
+        self._screen_transform = new_tf
+        self._clear_reticle_timers()
+        self._hide_reticle()
+        if self._capturing or self._pipeline is None or self._stop_event.is_set():
+            return
+        cam = self._get_active_cam()
+        if not cam:
+            return
+        new_dir = camera_video_direction(new_tf, bool(cam.get("is_rear")))
+        if (old_tf % 2) != (new_tf % 2):
+            self._start_viewfinder(0)
+        else:
+            flip = self._pipeline.get_by_name("flip")
+            if flip is not None:
+                flip.set_property("video-direction", new_dir)
+            else:
+                self._start_viewfinder(0)
+
+    def _pipeline_candidates(self, cam: dict) -> list[str]:
+        dev = cam["dev"]
+        vdir = camera_video_direction(self._screen_transform, bool(cam.get("is_rear")))
+        cands = []
+        # Omit strict framerate=30/1 so exposure_dynamic_framerate=1 lowers shutter speed in dim light
+        for w, h in cam["preview_sizes"]:
+            cands.append(
+                f"v4l2src device={dev} ! image/jpeg,width={w},height={h} "
+                f"! jpegdec ! videoflip name=flip video-direction={vdir} "
+                "! videoconvert ! gtk4paintablesink name=sink sync=false"
+            )
+        cands.append(
+            f"v4l2src device={dev} ! image/jpeg ! jpegdec "
+            f"! videoflip name=flip video-direction={vdir} "
+            "! videoconvert ! gtk4paintablesink name=sink sync=false"
+        )
+        cands.append(
+            f"v4l2src device={dev} ! videoflip name=flip video-direction={vdir} "
+            "! videoconvert ! gtk4paintablesink name=sink sync=false"
+        )
+        return cands
+
+    def _start_viewfinder(self, attempt: int = 0) -> None:
+        self._stop_viewfinder()
+        cam = self._get_active_cam()
+        if not cam or self._capturing or self._stop_event.is_set():
+            return
+        cands = self._pipeline_candidates(cam)
+        if attempt >= len(cands):
+            self._toast("No se pudo iniciar el visor en vivo.", timeout=4)
+            return
+        self._pipeline_attempt = attempt
+        desc = cands[attempt]
+        try:
+            pipeline = Gst.parse_launch(desc)
+        except GLib.Error as exc:
+            self._start_viewfinder(attempt + 1)
+            return
+
+        sink = pipeline.get_by_name("sink")
+        if sink is not None:
+            paintable = sink.get_property("paintable")
+            self._picture.set_paintable(paintable)
+
+        bus = pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::error", self._on_gst_error)
+
+        self._pipeline = pipeline
+        ret = pipeline.set_state(Gst.State.PLAYING)
+        if ret == Gst.StateChangeReturn.FAILURE:
+            self._stop_viewfinder()
+            self._start_viewfinder(attempt + 1)
+
+    def _on_gst_error(self, _bus: Gst.Bus, msg: Gst.Message) -> None:
+        if self._capturing or self._stop_event.is_set():
+            return
+        next_attempt = self._pipeline_attempt + 1
+        GLib.idle_add(self._retry_viewfinder, next_attempt)
+
+    def _retry_viewfinder(self, next_attempt: int) -> bool:
+        if not self._capturing and not self._stop_event.is_set():
+            self._start_viewfinder(next_attempt)
+        return False
+
+    def _stop_viewfinder(self) -> None:
+        pipeline = self._pipeline
+        self._pipeline = None
+        if pipeline is None:
+            return
+        try:
+            bus = pipeline.get_bus()
+            if bus is not None:
+                bus.remove_signal_watch()
+        except Exception:
+            pass
+        pipeline.set_state(Gst.State.NULL)
+        pipeline.get_state(Gst.SECOND)
+
+    def _on_switch_camera(self, _btn: Gtk.Button) -> None:
+        if len(self._cameras) <= 1 or self._capturing:
+            return
+        self._active_roi = None
+        self._hide_reticle()
+        self._btn_auto_af.set_visible(False)
+        self._active_cam_idx = (self._active_cam_idx + 1) % len(self._cameras)
+        cam = self._get_active_cam()
+        if not (cam and cam.get("is_rear")):
+            flash_off()
+        elif FLASH_MODES[self._flash_mode_idx][0] == "torch":
+            flash_set_level(FLASH_LEVEL_TORCH)
+        if cam and cam.get("is_rear"):
+            apply_rear_isp_profile(cam["dev"], SCENE_MODES[self._scene_idx][2])
+        self._update_camera_ui()
+        self._start_viewfinder(0)
+        if cam:
+            self._toast(cam["label"], timeout=2)
+
+    def _draw_reticle(self, _area: Gtk.DrawingArea, ctx: cairo.Context, _w: int, _h: int) -> None:
+        if self._reticle_xy is None:
+            return
+        cx, cy = self._reticle_xy
+        half = 44.0
+        arm = 14.0
+        if self._reticle_locked:
+            ctx.set_source_rgba(0.204, 0.827, 0.600, 0.96)  # #34d399 emerald
+        else:
+            ctx.set_source_rgba(0.176, 0.831, 0.749, 0.96)  # #2dd4bf cyan
+        ctx.set_line_width(3.0)
+        ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+        # Subtle outer shadow for bright daylight visibility
+        for pass_i in range(2):
+            if pass_i == 0:
+                ctx.save()
+                ctx.set_source_rgba(0.0, 0.0, 0.0, 0.48)
+                ctx.set_line_width(5.5)
+            else:
+                ctx.restore()
+            # 4 corner brackets
+            for sx, sy in [(-1, -1), (1, -1), (-1, 1), (1, 1)]:
+                x0 = cx + sx * half
+                y0 = cy + sy * half
+                ctx.move_to(x0, y0)
+                ctx.line_to(x0 - sx * arm, y0)
+                ctx.move_to(x0, y0)
+                ctx.line_to(x0, y0 - sy * arm)
+            ctx.stroke()
+            # Center dot
+            ctx.arc(cx, cy, 3.0, 0, 6.2831853)
+            ctx.fill()
+
+    def _clear_reticle_timers(self) -> None:
+        if self._reticle_timer_lock:
+            GLib.source_remove(self._reticle_timer_lock)
+            self._reticle_timer_lock = 0
+        if self._reticle_timer_hide:
+            GLib.source_remove(self._reticle_timer_hide)
+            self._reticle_timer_hide = 0
+
+    def _hide_reticle(self) -> bool:
+        self._reticle_timer_hide = 0
+        self._reticle_xy = None
+        self._reticle_area.queue_draw()
+        return False
+
+    def _mark_reticle_locked(self) -> bool:
+        self._reticle_timer_lock = 0
+        self._reticle_locked = True
+        self._reticle_area.queue_draw()
+        return False
+
+    def _on_viewfinder_tap(self, _gesture: Gtk.GestureClick, _n_press: int, x: float, y: float) -> None:
+        if self._capturing:
+            return
+        cam = self._get_active_cam()
+        if not cam:
+            return
+        if not cam.get("is_rear"):
+            self._toast("Enfoque táctil solo disponible en cámara trasera", timeout=2)
+            return
+        pw = self._picture.get_width()
+        ph = self._picture.get_height()
+        if pw <= 0 or ph <= 0:
+            return
+
+        # Compute exact displayed video rectangle inside Gtk.Picture (ContentFit.CONTAIN)
+        paintable = self._picture.get_paintable()
+        if paintable is not None:
+            iw = paintable.get_intrinsic_width()
+            ih = paintable.get_intrinsic_height()
+        else:
+            iw, ih = 16, 9
+        if iw <= 0 or ih <= 0:
+            iw, ih = 16, 9
+        scale = min(pw / iw, ph / ih)
+        vw, vh = iw * scale, ih * scale
+        vx, vy = (pw - vw) / 2.0, (ph - vh) / 2.0
+        if not (vx <= x <= vx + vw and vy <= y <= vy + vh):
+            return
+        nx = (x - vx) / vw
+        ny = (y - vy) / vh
+        vdir = camera_video_direction(self._screen_transform, bool(cam.get("is_rear")))
+        sx, sy = unrotate_roi_coords(nx, ny, vdir)
+
+        self._active_roi = (sx, sy)
+        self._clear_reticle_timers()
+        self._reticle_xy = (x, y)
+        self._reticle_locked = False
+        self._reticle_area.queue_draw()
+        self._btn_auto_af.set_visible(True)
+        self._reticle_timer_lock = GLib.timeout_add(450, self._mark_reticle_locked)
+        self._reticle_timer_hide = GLib.timeout_add(3500, self._hide_reticle)
+
+        dev = cam["dev"]
+        def _apply() -> None:
+            v4l2_set_ctrl(dev, "focus_automatic_continuous", 1)
+            ok, _box, err = rtk_set_roi(dev, sx, sy)
+            if not ok:
+                GLib.idle_add(self._toast, f"AF táctil: {err}", 3)
+        threading.Thread(target=_apply, daemon=True, name="f110cam-roi").start()
+
+    def _on_clear_roi(self, _btn: Gtk.Button) -> None:
+        self._active_roi = None
+        self._clear_reticle_timers()
+        self._hide_reticle()
+        self._btn_auto_af.set_visible(False)
+        cam = self._get_active_cam()
+        if cam and cam.get("is_rear"):
+            dev = cam["dev"]
+            threading.Thread(target=lambda: rtk_clear_roi(dev), daemon=True).start()
+        self._toast("Enfoque y exposición automáticos", timeout=2)
+
+    def _on_wm_toggled(self, btn: Gtk.ToggleButton) -> None:
+        self._watermark_enabled = btn.get_active()
+        self._hud_bar.set_visible(self._watermark_enabled)
+        self._toast(
+            "Barra GPS activada" if self._watermark_enabled else "Barra GPS oculta",
+            timeout=2,
+        )
+
+    def _on_fullscreen_toggled(self, btn: Gtk.ToggleButton) -> None:
+        if btn.get_active():
+            self.fullscreen()
+        else:
+            self.unfullscreen()
+
+    def _on_note_changed(self, entry: Gtk.Entry) -> None:
+        self._note_text = entry.get_text()
+        self._update_gps_hud()
+
+    def _on_key_pressed(self, _ctrl, keyval: int, _keycode: int, _state) -> bool:
+        if keyval in (Gdk.KEY_space, Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            focus = self.get_focus()
+            if isinstance(focus, Gtk.Editable):
+                return False
+            self.trigger_capture()
+            return True
+        if keyval == Gdk.KEY_Escape:
+            if self._btn_fs.get_active():
+                self._btn_fs.set_active(False)
+                return True
+        return False
+
+    def _refresh_v4l2_ctrls(self) -> None:
+        cam = self._get_active_cam()
+        if not cam:
+            return
+        ctrls = v4l2_get_ctrls(
+            cam["dev"],
+            ["focus_automatic_continuous", "focus_absolute", "power_line_frequency", "backlight_compensation"],
+        )
+        ev_cur = rtk_get_ev(cam["dev"]) if cam.get("is_rear") else None
+        iso_cur = rtk_get_iso(cam["dev"]) if cam.get("is_rear") else None
+        self._syncing = True
+        try:
+            self._dd_scene.set_sensitive(bool(cam.get("is_rear")))
+            self._dd_scene.set_selected(self._scene_idx)
+            self._dd_iso.set_sensitive(iso_cur is not None)
+            if iso_cur is not None:
+                best_iso = min(range(len(ISO_CHOICES)), key=lambda i: abs(ISO_CHOICES[i][1] - iso_cur))
+                self._dd_iso.set_selected(best_iso)
+            has_af = "focus_automatic_continuous" in ctrls
+            self._sw_af.set_sensitive(has_af)
+            if has_af:
+                af = ctrls["focus_automatic_continuous"] != 0
+                self._sw_af.set_active(af)
+                self._scale_focus.set_sensitive(not af and "focus_absolute" in ctrls)
+            else:
+                self._scale_focus.set_sensitive(False)
+            if "focus_absolute" in ctrls:
+                self._scale_focus.set_value(float(ctrls["focus_absolute"]))
+            has_freq = "power_line_frequency" in ctrls
+            self._dd_freq.set_sensitive(has_freq)
+            if has_freq:
+                for i, (_, code) in enumerate(POWER_LINE_CHOICES):
+                    if code == ctrls["power_line_frequency"]:
+                        self._dd_freq.set_selected(i)
+                        break
+            has_blc = "backlight_compensation" in ctrls
+            self._dd_blc.set_sensitive(has_blc)
+            if has_blc:
+                self._dd_blc.set_selected(max(0, min(2, ctrls["backlight_compensation"])))
+            self._dd_enhance.set_selected(self._enhance_idx)
+            self._dd_ev.set_sensitive(ev_cur is not None)
+            if ev_cur is not None:
+                best_idx = min(range(len(EV_CHOICES)), key=lambda i: abs(EV_CHOICES[i][1] - ev_cur))
+                self._dd_ev.set_selected(best_idx)
+        finally:
+            self._syncing = False
+
+    def _on_af_toggled(self, sw: Gtk.Switch, _param) -> None:
+        if self._syncing:
+            return
+        cam = self._get_active_cam()
+        if not cam:
+            return
+        af = sw.get_active()
+        ok, err = v4l2_set_ctrl(cam["dev"], "focus_automatic_continuous", 1 if af else 0)
+        if not ok:
+            self._toast(err, timeout=3)
+            self._refresh_v4l2_ctrls()
+            return
+        self._scale_focus.set_sensitive(not af)
+
+    def _on_focus_changed(self, scale: Gtk.Scale) -> None:
+        if self._syncing or self._sw_af.get_active():
+            return
+        cam = self._get_active_cam()
+        if cam:
+            v4l2_set_ctrl(cam["dev"], "focus_absolute", int(round(scale.get_value())))
+
+    def _on_freq_changed(self, dd: Gtk.DropDown, _param) -> None:
+        if self._syncing:
+            return
+        cam = self._get_active_cam()
+        idx = dd.get_selected()
+        if cam and 0 <= idx < len(POWER_LINE_CHOICES):
+            v4l2_set_ctrl(cam["dev"], "power_line_frequency", POWER_LINE_CHOICES[idx][1])
+
+    def _on_blc_changed(self, dd: Gtk.DropDown, _param) -> None:
+        if self._syncing:
+            return
+        cam = self._get_active_cam()
+        if cam:
+            v4l2_set_ctrl(cam["dev"], "backlight_compensation", dd.get_selected())
+
+    def _on_enhance_changed(self, dd: Gtk.DropDown, _param) -> None:
+        if self._syncing:
+            return
+        idx = dd.get_selected()
+        if 0 <= idx < len(ENHANCE_CHOICES):
+            self._enhance_idx = idx
+            self._toast(f"Mejora: {ENHANCE_CHOICES[idx][0]}", timeout=2)
+
+    def _on_scene_changed(self, dd: Gtk.DropDown, _param) -> None:
+        if self._syncing:
+            return
+        idx = dd.get_selected()
+        cam = self._get_active_cam()
+        if cam and cam.get("is_rear") and 0 <= idx < len(SCENE_MODES):
+            self._scene_idx = idx
+            _, label, profile, _ = SCENE_MODES[idx]
+            apply_rear_isp_profile(cam["dev"], profile)
+            self._refresh_v4l2_ctrls()
+            self._toast(f"Escena: {label}", timeout=2)
+
+    def _on_iso_changed(self, dd: Gtk.DropDown, _param) -> None:
+        if self._syncing:
+            return
+        cam = self._get_active_cam()
+        idx = dd.get_selected()
+        if cam and cam.get("is_rear") and 0 <= idx < len(ISO_CHOICES):
+            label, mask = ISO_CHOICES[idx]
+            ok, err = rtk_set_iso(cam["dev"], mask)
+            if not ok:
+                self._toast(f"ISO error: {err}", timeout=3)
+            else:
+                self._toast(f"ISO: {label}", timeout=2)
+
+    def _on_ev_changed(self, dd: Gtk.DropDown, _param) -> None:
+        if self._syncing:
+            return
+        cam = self._get_active_cam()
+        idx = dd.get_selected()
+        if cam and cam.get("is_rear") and 0 <= idx < len(EV_CHOICES):
+            ev = EV_CHOICES[idx][1]
+            ok, err = rtk_set_ev(cam["dev"], ev)
+            if not ok:
+                self._toast(f"EV error: {err}", timeout=3)
+            else:
+                self._toast(f"Exposición EV: {EV_CHOICES[idx][0]}", timeout=2)
+
+    def trigger_capture(self) -> None:
+        cam = self._get_active_cam()
+        if not cam or self._capturing:
+            return
+        self._capturing = True
+        self._btn_shutter.set_sensitive(False)
+        self._btn_switch.set_sensitive(False)
+        self._toast("Enfocando y capturando...", timeout=2)
+
+        self._flash_box.set_visible(True)
+        GLib.timeout_add(160, self._hide_flash)
+
+        gps_snap = dict(self._gps_state)
+        wm = self._watermark_enabled
+        note = self._note_text
+        enhance_filter = ENHANCE_CHOICES[self._enhance_idx][1]
+        active_roi = self._active_roi if cam.get("is_rear") else None
+        flash_mode = FLASH_MODES[self._flash_mode_idx][0] if cam.get("is_rear") else "off"
+        multiframe = bool(cam.get("is_rear") and SCENE_MODES[self._scene_idx][3])
+        video_dir = camera_video_direction(self._screen_transform, bool(cam.get("is_rear")))
+        out_dir = get_pictures_dir()
+        out_path = str(out_dir / f"F110_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg")
+
+        self._stop_viewfinder()
+        threading.Thread(
+            target=self._capture_worker,
+            args=(cam, gps_snap, out_path, wm, note, enhance_filter, active_roi, flash_mode, multiframe, video_dir),
+            daemon=True,
+            name="f110cam-capture",
+        ).start()
+
+    def _hide_flash(self) -> bool:
+        self._flash_box.set_visible(False)
+        return False
+
+    def _capture_worker(
+        self,
+        cam: dict,
+        gps_snap: dict,
+        out_path: str,
+        wm: bool,
+        note: str,
+        enhance_filter: str,
+        active_roi: tuple[float, float] | None,
+        flash_mode: str,
+        multiframe: bool,
+        video_dir: int,
+    ) -> None:
+        time.sleep(0.18)
+        ok, msg, has_fix = capture_gps_photo(
+            cam,
+            gps_snap,
+            out_path,
+            wm,
+            note,
+            enhance_filter=enhance_filter,
+            active_roi=active_roi,
+            flash_mode=flash_mode,
+            multiframe=multiframe,
+            video_dir=video_dir,
+        )
+        GLib.idle_add(self._on_capture_done, ok, msg, has_fix, out_path)
+
+    def _on_capture_done(self, ok: bool, msg: str, has_fix: bool, out_path: str) -> bool:
+        self._capturing = False
+        self._btn_shutter.set_sensitive(bool(self._cameras))
+        self._btn_switch.set_sensitive(len(self._cameras) > 1)
+        if ok:
+            self._last_photo_path = out_path
+            self._update_thumbnail()
+            fix_txt = "con coordenadas GPS" if has_fix else "sin fix GPS"
+            self._toast(f"Foto guardada {fix_txt}: {Path(out_path).name}", timeout=3)
+        else:
+            self._toast(f"Error al capturar: {msg}", timeout=4)
+        self._start_viewfinder(0)
+        return False
+
+    def _update_thumbnail(self) -> None:
+        if self._last_photo_path and os.path.exists(self._last_photo_path):
+            tex = load_square_thumbnail(self._last_photo_path, size=46)
+            if tex is not None:
+                self._thumb_img.set_from_paintable(tex)
+                self._thumb_img.set_pixel_size(46)
+                self._btn_thumb.set_sensitive(True)
+                return
+        self._thumb_img.set_from_icon_name("image-x-generic-symbolic")
+        self._thumb_img.set_pixel_size(24)
+        self._btn_thumb.set_sensitive(False)
+
+    def _on_open_last_photo(self, _btn: Gtk.Button) -> None:
+        if not self._last_photo_path or not os.path.exists(self._last_photo_path):
+            return
+        try:
+            Gio.AppInfo.launch_default_for_uri(Path(self._last_photo_path).as_uri(), None)
+        except GLib.Error as exc:
+            self._toast(f"No se pudo abrir la foto: {exc.message}", timeout=4)
+
+    def _on_open_folder(self, _btn: Gtk.Button) -> None:
+        out_dir = get_pictures_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            Gio.AppInfo.launch_default_for_uri(out_dir.as_uri(), None)
+        except GLib.Error as exc:
+            self._toast(f"No se pudo abrir la carpeta: {exc.message}", timeout=4)
+
+    def _gps_reader_loop(self) -> None:
+        while not self._stop_event.is_set():
+            sock: socket.socket | None = None
+            try:
+                sock = socket.create_connection((GPSD_HOST, GPSD_PORT), timeout=3.0)
+                sock.settimeout(2.5)
+                sock.sendall(b'?WATCH={"enable":true,"json":true}\n')
+                self._gps_state["connected"] = True
+                GLib.idle_add(self._update_gps_hud)
+                buf = b""
+                while not self._stop_event.is_set():
+                    try:
+                        chunk = sock.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        raw_line, buf = buf.split(b"\n", 1)
+                        try:
+                            msg = json.loads(raw_line.decode("utf-8", errors="ignore").strip())
+                        except json.JSONDecodeError:
+                            continue
+                        if _parse_gps_tpv_sky(self._gps_state, msg):
+                            GLib.idle_add(self._update_gps_hud)
+            except OSError:
+                self._gps_state["connected"] = False
+                self._gps_state["mode"] = 0
+                GLib.idle_add(self._update_gps_hud)
+                self._stop_event.wait(3.0)
+            finally:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            if not self._stop_event.is_set():
+                self._stop_event.wait(1.0)
+
+    def _on_clock_tick(self) -> bool:
+        if self._stop_event.is_set():
+            return False
+        self._update_gps_hud()
+        return True
+
+    def _update_gps_hud(self) -> bool:
+        bar = build_gps_bar_text(self._gps_state, self._note_text, datetime.now())
+        self._hud_lp.set_text(bar["left_primary"])
+        self._hud_ld.set_text(bar["left_detail"])
+        self._hud_rp.set_text(bar["right_primary"])
+        self._hud_rd.set_text(bar["right_detail"])
+        if bar["note"]:
+            self._hud_note.set_text(bar["note"])
+            self._hud_note.set_visible(True)
+        else:
+            self._hud_note.set_visible(False)
+
+        mode = int(self._gps_state.get("mode", 0) or 0)
+        u_sat = int(self._gps_state.get("uSat", 0) or 0)
+        n_sat = int(self._gps_state.get("nSat", 0) or 0)
+        for cls in ("hud-pill-ok", "hud-pill-warn", "hud-pill-off"):
+            self._lbl_gps_badge.remove_css_class(cls)
+        if mode >= 3:
+            self._lbl_gps_badge.set_text(f"● Fix 3D ({u_sat}/{n_sat})")
+            self._lbl_gps_badge.add_css_class("hud-pill-ok")
+        elif mode == 2:
+            self._lbl_gps_badge.set_text(f"● Fix 2D ({u_sat}/{n_sat})")
+            self._lbl_gps_badge.add_css_class("hud-pill-warn")
+        elif not self._gps_state.get("connected"):
+            self._lbl_gps_badge.set_text("● Sin gpsd")
+            self._lbl_gps_badge.add_css_class("hud-pill-off")
+        else:
+            self._lbl_gps_badge.set_text(f"● Sin fix ({u_sat}/{n_sat})")
+            self._lbl_gps_badge.add_css_class("hud-pill-off")
+        return False
+
+    def _on_close_request(self, _win: Gtk.Window) -> bool:
+        self._stop_event.set()
+        if self._clock_id:
+            GLib.source_remove(self._clock_id)
+            self._clock_id = 0
+        if self._dbus_conn is not None and self._display_sub_id:
+            try:
+                self._dbus_conn.signal_unsubscribe(self._display_sub_id)
+            except Exception:
+                pass
+            self._display_sub_id = 0
+        self._stop_viewfinder()
+        flash_off()
+        return False
+
+
+class F110CameraApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self._win: F110CameraWindow | None = None
+        self._trigger_requested = False
+
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(APP_CSS.encode("utf-8"))
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        args = command_line.get_arguments()[1:]
+        self._trigger_requested = "--trigger" in args
+        self.activate()
+        return 0
+
+    def do_activate(self) -> None:
+        existed = self._win is not None
+        if not existed:
+            self._win = F110CameraWindow(self)
+            self._win.maximize()
+        self._win.present()
+        if existed and self._trigger_requested:
+            if time.monotonic() - self._win._opened_at > 1.5:
+                self._win.trigger_capture()
+        self._trigger_requested = False
+
+
+def main() -> int:
+    Gst.init(None)
+    GLib.set_prgname(APP_PRGNAME)
+    GLib.set_application_name(APP_TITLE)
+    app = F110CameraApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

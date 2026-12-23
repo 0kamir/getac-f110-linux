@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOUCH_DIR="${SCRIPT_DIR}/getac-touch"
 ACPI_DIR="${SCRIPT_DIR}/getac-f110-acpi"
+CONTROL_DIR="${SCRIPT_DIR}/getac-f110-control"
 DRY_RUN=0
 NO_DKMS=0
 
@@ -12,10 +13,11 @@ usage() {
 Usage: $(basename "$0") [--dry-run] [--no-dkms]
 
 Installs the Getac F110G4 Linux support stack:
-  - getac-touch CLI -> /usr/local/bin/getac-touch
-  - udev rule       -> /etc/udev/rules.d/99-getac-f110-touch.rules
-  - systemd service -> /etc/systemd/system/getac-touch-restore.service
-  - getac_f110 kmod -> DKMS (or direct make + modprobe fallback)
+  - getac-touch CLI   -> /usr/local/bin/getac-touch
+  - udev rules        -> /etc/udev/rules.d/99-getac-f110-{touch,acpi}.rules
+  - systemd service   -> /etc/systemd/system/getac-touch-restore.service
+  - getac_f110 kmod   -> DKMS (or direct make + modprobe fallback)
+  - F110 Control/Cam  -> /usr/local/bin/{f110-control,f110-camera,getac-sunlight-toggle}
 EOF
 }
 
@@ -43,11 +45,11 @@ if [[ "$DRY_RUN" -eq 0 && "$EUID" -ne 0 ]]; then
     exit 1
 fi
 
-echo "==> [1/3] Building and installing getac-touch..."
+echo "==> [1/4] Building and installing getac-touch..."
 run make -C "$TOUCH_DIR" all test
 run make -C "$TOUCH_DIR" install
 
-echo "==> [2/3] Reloading udev rules and enabling getac-touch-restore.service..."
+echo "==> [2/4] Reloading udev rules and enabling getac-touch-restore.service..."
 run udevadm control --reload-rules
 run udevadm trigger --subsystem-match=hidraw
 if command -v systemctl >/dev/null 2>&1; then
@@ -57,7 +59,7 @@ else
     echo "  (systemctl not found; skipping service enable)"
 fi
 
-echo "==> [3/3] Installing getac_f110 ACPI platform driver..."
+echo "==> [3/4] Installing getac_f110 ACPI platform driver..."
 if [[ "$NO_DKMS" -eq 1 ]]; then
     echo "  (--no-dkms specified; building module directly)"
     run make -C "$ACPI_DIR" all
@@ -82,4 +84,16 @@ else
     run insmod "${ACPI_DIR}/getac_f110.ko"
 fi
 
-echo "Done! Try: getac-touch status"
+echo "==> [4/4] Installing F110 Control, F110 Camera, and ACPI udev rule..."
+run install -m 644 "${CONTROL_DIR}/99-getac-f110-acpi.rules" /etc/udev/rules.d/99-getac-f110-acpi.rules
+run install -m 755 "${CONTROL_DIR}/f110-control" "${CONTROL_DIR}/f110-camera" "${CONTROL_DIR}/getac-sunlight-toggle" /usr/local/bin/
+run mkdir -p /usr/local/share/applications /usr/local/share/icons/hicolor/scalable/apps
+run install -m 644 "${CONTROL_DIR}/f110-control.desktop" "${CONTROL_DIR}/f110-camera.desktop" /usr/local/share/applications/
+run install -m 644 "${CONTROL_DIR}/f110-control.svg" "${CONTROL_DIR}/f110-camera.svg" /usr/local/share/icons/hicolor/scalable/apps/
+run udevadm control --reload-rules
+run udevadm trigger --subsystem-match=platform --sysname-match=MTC0303:00
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    run gtk-update-icon-cache -q -t -f /usr/local/share/icons/hicolor || true
+fi
+
+echo "Done! Try: getac-touch status | f110-control | f110-camera"

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=F110 Camera
+GenericName=Cámara GPS
+Comment=Cámara táctil a pantalla completa con telemetría y etiquetas EXIF GPS
+Exec=/usr/local/bin/f110-camera
+Icon=f110-camera
+Terminal=false
+Categories=Graphics;Photography;Geography;
+StartupWMClass=f110-camera
