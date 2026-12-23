@@ -13,6 +13,7 @@
 
 import glob
 import json
+import math
 import os
 import shutil
 import socket
@@ -747,6 +748,82 @@ def is_driver_loaded(mod_name: str) -> bool:
     return Path(f"/sys/module/{mod_name}").is_dir()
 
 
+_CARDINALS_ES = ("N", "NE", "E", "SE", "S", "SO", "O", "NO")
+
+
+def heading_to_cardinal(deg: float) -> str:
+    idx = int(((deg % 360.0) + 22.5) // 45.0) % 8
+    return _CARDINALS_ES[idx]
+
+
+def find_iio_sensor(target_name: str) -> Path | None:
+    for d in sorted(glob.glob("/sys/bus/iio/devices/iio:device*")):
+        p = Path(d)
+        name_p = p / "name"
+        if name_p.exists():
+            try:
+                if name_p.read_text(encoding="utf-8").strip() == target_name:
+                    return p
+            except OSError:
+                continue
+    return None
+
+
+def _read_iio_float(path: Path) -> float | None:
+    try:
+        return float(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def read_compass_data(magn_dir: Path | None) -> tuple[float | None, float | None]:
+    if magn_dir is None:
+        return None, None
+    hdg = None
+    hdg_raw = _read_iio_float(magn_dir / "in_rot_from_north_magnetic_tilt_comp_raw")
+    hdg_scale = _read_iio_float(magn_dir / "in_rot_scale")
+    if hdg_raw is not None and hdg_scale is not None:
+        hdg = (hdg_raw * hdg_scale) % 360.0
+
+    field_ut = None
+    ms = _read_iio_float(magn_dir / "in_magn_scale")
+    mx = _read_iio_float(magn_dir / "in_magn_x_raw")
+    my = _read_iio_float(magn_dir / "in_magn_y_raw")
+    mz = _read_iio_float(magn_dir / "in_magn_z_raw")
+    if None not in (ms, mx, my, mz):
+        bx = mx * ms * 100.0
+        by = my * ms * 100.0
+        bz = mz * ms * 100.0
+        field_ut = math.sqrt(bx * bx + by * by + bz * bz)
+    return hdg, field_ut
+
+
+def read_tilt_data(
+    accel_dir: Path | None, gravity_dir: Path | None
+) -> tuple[float | None, float | None]:
+    if gravity_dir is not None:
+        sc = _read_iio_float(gravity_dir / "in_gravity_scale")
+        gx = _read_iio_float(gravity_dir / "in_gravity_x_raw")
+        gy = _read_iio_float(gravity_dir / "in_gravity_y_raw")
+        gz = _read_iio_float(gravity_dir / "in_gravity_z_raw")
+        if None not in (sc, gx, gy, gz):
+            vx, vy, vz = gx * sc, gy * sc, gz * sc
+            roll = math.degrees(math.atan2(-vx, vz))
+            pitch = math.degrees(math.atan2(vy, math.sqrt(vx * vx + vz * vz)))
+            return roll, pitch
+    if accel_dir is not None:
+        sc = _read_iio_float(accel_dir / "in_accel_scale")
+        ax = _read_iio_float(accel_dir / "in_accel_x_raw")
+        ay = _read_iio_float(accel_dir / "in_accel_y_raw")
+        az = _read_iio_float(accel_dir / "in_accel_z_raw")
+        if None not in (sc, ax, ay, az):
+            vx, vy, vz = ax * sc, ay * sc, az * sc
+            roll = math.degrees(math.atan2(vx, -vz))
+            pitch = math.degrees(math.atan2(vy, math.sqrt(vx * vx + vz * vz)))
+            return roll, pitch
+    return None, None
+
+
 class F110ControlWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application) -> None:
         super().__init__(application=app, title=APP_TITLE)
@@ -756,6 +833,16 @@ class F110ControlWindow(Adw.ApplicationWindow):
         self._syncing = False
         self._stop_event = threading.Event()
         self._timer_id = 0
+        self._sensor_timer_id = 0
+        self._iio_magn = find_iio_sensor("magn_3d")
+        self._iio_accel = find_iio_sensor("accel_3d")
+        self._iio_gravity = find_iio_sensor("gravity")
+        self._compass_deg: float | None = None
+        self._compass_ut: float | None = None
+        self._tilt_roll: float | None = None
+        self._tilt_pitch: float | None = None
+        self._roll_zero = 0.0
+        self._pitch_zero = 0.0
         self._cameras = detect_cameras()
         self._camera_dev, self._camera_name = detect_rear_camera()
         self._active_cam_idx = 0
@@ -839,10 +926,16 @@ class F110ControlWindow(Adw.ApplicationWindow):
             self._stack.set_visible_child_name(tab_name)
 
     def _on_tab_changed(self, stack: Adw.ViewStack, _param) -> None:
-        if stack.get_visible_child_name() != "camera":
+        cur = stack.get_visible_child_name()
+        if cur != "camera":
             self._stop_preview_ui()
+        if cur == "gps":
+            self._start_sensor_polling()
+        else:
+            self._stop_sensor_polling()
 
     def _on_close_request(self, _win: Gtk.Window) -> bool:
+        self._stop_sensor_polling()
         self._stop_preview()
         self._stop_event.set()
         if self._timer_id:
@@ -1039,12 +1132,51 @@ class F110ControlWindow(Adw.ApplicationWindow):
         )
 
     # ------------------------------------------------------------------
-    # Page 3: GPS
+    # Page 3: GPS / Brújula y nivel
     # ------------------------------------------------------------------
     def _build_gps_page(self) -> None:
         page = Adw.PreferencesPage()
-        page.set_title("GPS")
+        page.set_title("GPS / Brújula")
         page.set_icon_name("find-location-symbolic")
+
+        compass_group = Adw.PreferencesGroup()
+        compass_group.set_title("Brújula y nivel (Camper)")
+        compass_group.set_description(
+            "Sensores de 9 ejes Intel ISH en tiempo real (compensada por inclinación)."
+        )
+        page.add(compass_group)
+
+        frame = Gtk.Frame()
+        frame.set_margin_bottom(6)
+        self._compass_area = Gtk.DrawingArea()
+        self._compass_area.set_content_height(215)
+        self._compass_area.set_hexpand(True)
+        self._compass_area.set_draw_func(self._draw_compass_level)
+        frame.set_child(self._compass_area)
+        compass_group.add(frame)
+
+        cal_row = Adw.ActionRow()
+        cal_row.set_title("Calibración de nivel")
+        self._compass_summary_lbl = Gtk.Label(label="Rumbo — · Inclinación —")
+        self._compass_summary_lbl.add_css_class("dim-label")
+        self._compass_summary_lbl.set_valign(Gtk.Align.CENTER)
+        cal_row.set_subtitle("Apoya la tablet plana y fija el cero si la superficie está nivelada")
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_box.set_valign(Gtk.Align.CENTER)
+        btn_zero = Gtk.Button(label="Fijar cero")
+        btn_zero.connect("clicked", self._on_level_zero)
+        btn_reset = Gtk.Button(label="Reset")
+        btn_reset.connect("clicked", self._on_level_reset)
+        btn_box.append(btn_zero)
+        btn_box.append(btn_reset)
+        cal_row.add_suffix(btn_box)
+        compass_group.add(cal_row)
+
+        status_row = Adw.ActionRow()
+        status_row.set_title("Lectura actual")
+        status_row.add_suffix(self._compass_summary_lbl)
+        compass_group.add(status_row)
 
         rx_group = Adw.PreferencesGroup()
         rx_group.set_title("Receptor GNSS (gpsd)")
@@ -1077,8 +1209,206 @@ class F110ControlWindow(Adw.ApplicationWindow):
         self._gps_time_row = self._make_kv_row(pos_group, "Hora UTC", "—")
 
         self._stack.add_titled_with_icon(
-            page, "gps", "GPS", "find-location-symbolic"
+            page, "gps", "GPS / Brújula", "find-location-symbolic"
         )
+
+    def _start_sensor_polling(self) -> None:
+        if self._sensor_timer_id:
+            return
+        self._on_sensor_tick()
+        self._sensor_timer_id = GLib.timeout_add(160, self._on_sensor_tick)
+
+    def _stop_sensor_polling(self) -> None:
+        if self._sensor_timer_id:
+            GLib.source_remove(self._sensor_timer_id)
+            self._sensor_timer_id = 0
+
+    def _on_level_zero(self, _btn: Gtk.Button) -> None:
+        if self._tilt_roll is not None and self._tilt_pitch is not None:
+            self._roll_zero = self._tilt_roll
+            self._pitch_zero = self._tilt_pitch
+            self._compass_area.queue_draw()
+            self._toast("Cero de nivel calibrado")
+
+    def _on_level_reset(self, _btn: Gtk.Button) -> None:
+        self._roll_zero = 0.0
+        self._pitch_zero = 0.0
+        self._compass_area.queue_draw()
+        self._toast("Nivel restablecido")
+
+    def _on_sensor_tick(self) -> bool:
+        if self._stop_event.is_set():
+            self._sensor_timer_id = 0
+            return False
+        hdg, ut = read_compass_data(self._iio_magn)
+        if hdg is not None:
+            if self._compass_deg is None:
+                self._compass_deg = hdg
+            else:
+                delta = (hdg - self._compass_deg + 540.0) % 360.0 - 180.0
+                self._compass_deg = (self._compass_deg + delta * 0.30) % 360.0
+        if ut is not None:
+            self._compass_ut = ut
+
+        roll, pitch = read_tilt_data(self._iio_accel, self._iio_gravity)
+        if roll is not None and pitch is not None:
+            if self._tilt_roll is None or self._tilt_pitch is None:
+                self._tilt_roll, self._tilt_pitch = roll, pitch
+            else:
+                self._tilt_roll = self._tilt_roll * 0.70 + roll * 0.30
+                self._tilt_pitch = self._tilt_pitch * 0.70 + pitch * 0.30
+
+        r_txt = f"{self._compass_deg:.0f}° {heading_to_cardinal(self._compass_deg)}" if self._compass_deg is not None else "—"
+        if self._tilt_roll is not None and self._tilt_pitch is not None:
+            rr = self._tilt_roll - self._roll_zero
+            pp = self._tilt_pitch - self._pitch_zero
+            t_txt = f"Lat {rr:+.1f}° · Front {pp:+.1f}°"
+        else:
+            t_txt = "—"
+        self._compass_summary_lbl.set_text(f"Rumbo {r_txt}  |  {t_txt}")
+        self._compass_area.queue_draw()
+        return True
+
+    def _draw_compass_level(
+        self, _area: Gtk.DrawingArea, ctx: cairo.Context, width: int, height: int
+    ) -> None:
+        ctx.set_source_rgb(0.06, 0.08, 0.11)
+        ctx.rectangle(0, 0, width, height)
+        ctx.fill()
+
+        radius = max(46.0, min(width / 4.8, height / 2.45))
+        cy = height / 2.0
+        cx_c = width * 0.27
+        cx_l = width * 0.73
+
+        # --- Left: Compass Rose ---
+        ctx.save()
+        ctx.translate(cx_c, cy)
+        ctx.set_source_rgba(0.11, 0.15, 0.20, 1.0)
+        ctx.arc(0, 0, radius, 0, math.tau)
+        ctx.fill_preserve()
+        ctx.set_source_rgba(0.28, 0.38, 0.48, 0.9)
+        ctx.set_line_width(2.0)
+        ctx.stroke()
+
+        hdg = self._compass_deg if self._compass_deg is not None else 0.0
+        ctx.save()
+        ctx.rotate(-math.radians(hdg))
+        for deg in range(0, 360, 15):
+            ang = math.radians(deg - 90)
+            is_card = (deg % 90) == 0
+            is_major = (deg % 45) == 0
+            inner = radius - (13 if is_card else (9 if is_major else 5))
+            ctx.move_to(math.cos(ang) * inner, math.sin(ang) * inner)
+            ctx.line_to(math.cos(ang) * (radius - 2), math.sin(ang) * (radius - 2))
+            if deg == 0:
+                ctx.set_source_rgb(0.95, 0.33, 0.33)
+                ctx.set_line_width(3.0)
+            elif is_card:
+                ctx.set_source_rgb(0.92, 0.96, 1.0)
+                ctx.set_line_width(2.2)
+            else:
+                ctx.set_source_rgba(0.60, 0.70, 0.80, 0.65)
+                ctx.set_line_width(1.2)
+            ctx.stroke()
+
+        ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        ctx.set_font_size(max(11.0, radius * 0.17))
+        for deg, lbl in [(0, "N"), (90, "E"), (180, "S"), (270, "O")]:
+            ang = math.radians(deg - 90)
+            tr = radius - 26
+            ext = ctx.text_extents(lbl)
+            ctx.move_to(math.cos(ang) * tr - ext.width / 2.0, math.sin(ang) * tr + ext.height / 2.0)
+            if deg == 0:
+                ctx.set_source_rgb(0.98, 0.40, 0.40)
+            else:
+                ctx.set_source_rgb(0.86, 0.92, 0.96)
+            ctx.show_text(lbl)
+        ctx.restore()
+
+        # Fixed red north marker triangle at top
+        ctx.move_to(0, -radius - 6)
+        ctx.line_to(-6, -radius + 5)
+        ctx.line_to(6, -radius + 5)
+        ctx.close_path()
+        ctx.set_source_rgb(0.98, 0.36, 0.36)
+        ctx.fill()
+
+        # Center heading readout
+        main_txt = f"{hdg:.0f}° {heading_to_cardinal(hdg)}" if self._compass_deg is not None else "N/D"
+        ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        ctx.set_font_size(max(14.0, radius * 0.24))
+        ext = ctx.text_extents(main_txt)
+        ctx.move_to(-ext.width / 2.0, ext.height * 0.18)
+        ctx.set_source_rgb(0.96, 0.98, 1.0)
+        ctx.show_text(main_txt)
+
+        if self._compass_ut is not None:
+            sub_txt = f"{self._compass_ut:.1f} µT"
+            ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+            ctx.set_font_size(max(9.5, radius * 0.14))
+            ext2 = ctx.text_extents(sub_txt)
+            ctx.move_to(-ext2.width / 2.0, ext2.height + radius * 0.19)
+            ctx.set_source_rgba(0.65, 0.80, 0.85, 0.9)
+            ctx.show_text(sub_txt)
+        ctx.restore()
+
+        # --- Right: 2D Camper Bubble Level ---
+        ctx.save()
+        ctx.translate(cx_l, cy)
+        ctx.set_source_rgba(0.11, 0.15, 0.20, 1.0)
+        ctx.arc(0, 0, radius, 0, math.tau)
+        ctx.fill_preserve()
+        ctx.set_source_rgba(0.28, 0.38, 0.48, 0.9)
+        ctx.set_line_width(2.0)
+        ctx.stroke()
+
+        max_deg = 15.0
+        for ring_deg in (2.0, 5.0, 10.0):
+            rr = radius * (ring_deg / max_deg)
+            ctx.arc(0, 0, rr, 0, math.tau)
+            ctx.set_source_rgba(0.45, 0.62, 0.72, 0.45 if ring_deg > 2.0 else 0.75)
+            ctx.set_line_width(1.4 if ring_deg == 2.0 else 1.0)
+            ctx.stroke()
+
+        ctx.move_to(-radius + 4, 0)
+        ctx.line_to(radius - 4, 0)
+        ctx.move_to(0, -radius + 4)
+        ctx.line_to(0, radius - 4)
+        ctx.set_source_rgba(0.45, 0.62, 0.72, 0.35)
+        ctx.set_line_width(1.0)
+        ctx.stroke()
+
+        roll = (self._tilt_roll - self._roll_zero) if self._tilt_roll is not None else 0.0
+        pitch = (self._tilt_pitch - self._pitch_zero) if self._tilt_pitch is not None else 0.0
+        total = math.hypot(roll, pitch)
+        if total <= 2.0:
+            br, bg, bb = 0.20, 0.83, 0.60  # #34d399 emerald
+        elif total <= 5.0:
+            br, bg, bb = 0.98, 0.75, 0.14  # #fbbf24 amber
+        else:
+            br, bg, bb = 0.97, 0.44, 0.44  # #f87171 coral
+
+        clamped = min(total, max_deg)
+        scale_r = (clamped / total) * (radius * 0.82 / max_deg) if total > 0.001 else 0.0
+        bx = roll * scale_r
+        by = pitch * scale_r
+        bub_r = max(10.0, radius * 0.17)
+        ctx.arc(bx, by, bub_r, 0, math.tau)
+        ctx.set_source_rgba(br, bg, bb, 0.88)
+        ctx.fill_preserve()
+        ctx.set_source_rgba(1.0, 1.0, 1.0, 0.75)
+        ctx.set_line_width(1.5)
+        ctx.stroke()
+
+        lvl_txt = f"{roll:+.1f}° / {pitch:+.1f}°" if self._tilt_roll is not None else "N/D"
+        ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        ctx.set_font_size(max(10.0, radius * 0.15))
+        ext3 = ctx.text_extents(lvl_txt)
+        ctx.move_to(-ext3.width / 2.0, radius * 0.62)
+        ctx.set_source_rgba(0.92, 0.96, 1.0, 0.95)
+        ctx.show_text(lvl_txt)
+        ctx.restore()
 
     def _make_kv_row(
         self, group: Adw.PreferencesGroup, title: str, value: str
@@ -1950,6 +2280,8 @@ class F110ControlApp(Adw.Application):
             self._win = F110ControlWindow(self)
         if self._initial_tab:
             self._win.switch_to_tab(self._initial_tab)
+            if self._initial_tab == "gps":
+                self._win._start_sensor_polling()
             self._initial_tab = None
         self._win.present()
 

@@ -159,6 +159,45 @@ def read_ambient_lux() -> float | None:
     return None
 
 
+_CARDINALS_ES = ("N", "NE", "E", "SE", "S", "SO", "O", "NO")
+_COMPASS_IIO_CACHE: Path | None | bool = False
+
+
+def heading_to_cardinal(deg: float) -> str:
+    return _CARDINALS_ES[int(((deg % 360.0) + 22.5) // 45.0) % 8]
+
+
+def find_compass_iio() -> Path | None:
+    global _COMPASS_IIO_CACHE
+    if _COMPASS_IIO_CACHE is not False:
+        return _COMPASS_IIO_CACHE  # type: ignore[return-value]
+    found: Path | None = None
+    for d in sorted(glob.glob("/sys/bus/iio/devices/iio:device*")):
+        p = Path(d)
+        name_p = p / "name"
+        if name_p.exists():
+            try:
+                if name_p.read_text(encoding="utf-8").strip() == "magn_3d":
+                    found = p
+                    break
+            except OSError:
+                continue
+    _COMPASS_IIO_CACHE = found
+    return found
+
+
+def read_compass_heading() -> float | None:
+    d = find_compass_iio()
+    if d is None:
+        return None
+    try:
+        raw = float((d / "in_rot_from_north_magnetic_tilt_comp_raw").read_text(encoding="utf-8").strip())
+        scale = float((d / "in_rot_scale").read_text(encoding="utf-8").strip())
+        return (raw * scale) % 360.0
+    except (OSError, ValueError):
+        return None
+
+
 def get_mutter_display_transform() -> int:
     """Return GNOME Mutter primary logical monitor transform (0..3)."""
     try:
@@ -692,11 +731,21 @@ def _parse_gps_tpv_sky(st: dict, msg: dict) -> bool:
     return False
 
 
-def build_gps_bar_text(gps_state: dict, note: str, now_local: datetime) -> dict:
+def build_gps_bar_text(
+    gps_state: dict,
+    note: str,
+    now_local: datetime,
+    compass_deg: float | None = None,
+) -> dict:
     mode = int(gps_state.get("mode", 0) or 0)
     lat = gps_state.get("lat")
     lon = gps_state.get("lon")
     has_fix = mode >= 2 and isinstance(lat, (int, float)) and isinstance(lon, (int, float))
+    az_txt = (
+        f"Az {compass_deg % 360.0:.0f}° {heading_to_cardinal(compass_deg)}"
+        if isinstance(compass_deg, (int, float))
+        else ""
+    )
 
     if has_fix:
         left_primary = f"LAT {lat:.6f}°    LON {lon:.6f}°"
@@ -715,6 +764,8 @@ def build_gps_bar_text(gps_state: dict, note: str, now_local: datetime) -> dict:
         n_sat = int(gps_state.get("nSat", 0) or 0)
         sat_str = f"{u_sat}/{n_sat} sat" if n_sat > 0 else f"{u_sat} sat"
         parts.append(f"{fix_lbl} ({sat_str})")
+        if az_txt:
+            parts.append(az_txt)
         spd = gps_state.get("speed_kmh")
         if isinstance(spd, (int, float)):
             parts.append(f"{spd:.1f} km/h")
@@ -732,6 +783,8 @@ def build_gps_bar_text(gps_state: dict, note: str, now_local: datetime) -> dict:
             left_detail = "gpsd no disponible"
         else:
             left_detail = "Sin señal satelital"
+        if az_txt:
+            left_detail = f"{left_detail}  ·  {az_txt}"
 
     right_primary = now_local.strftime("%Y-%m-%d   %H:%M:%S")
     t_str = gps_state.get("time") or ""
@@ -929,7 +982,13 @@ def encode_bgr0_to_jpeg(buf: bytearray, w: int, h: int, out_jpg: str) -> tuple[b
         return False, str(exc)
 
 
-def embed_exif_gps(jpg_path: str, gps_state: dict, note: str, now_local: datetime) -> tuple[bool, str]:
+def embed_exif_gps(
+    jpg_path: str,
+    gps_state: dict,
+    note: str,
+    now_local: datetime,
+    compass_deg: float | None = None,
+) -> tuple[bool, str]:
     exiftool_bin = find_exiftool()
     if not exiftool_bin:
         return False, "exiftool no está instalado"
@@ -944,6 +1003,11 @@ def embed_exif_gps(jpg_path: str, gps_state: dict, note: str, now_local: datetim
     note_clean = note.strip()
     if note_clean:
         args.append(f"-ImageDescription={note_clean}")
+    if isinstance(compass_deg, (int, float)):
+        args.extend([
+            f"-GPSImgDirection={compass_deg % 360.0:.1f}",
+            "-GPSImgDirectionRef=M",
+        ])
 
     mode = int(gps_state.get("mode", 0) or 0)
     lat = gps_state.get("lat")
@@ -1003,11 +1067,12 @@ def capture_gps_photo(
     now_local = datetime.now()
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    bar = build_gps_bar_text(gps_state, note, now_local)
+    is_rear = bool(cam.get("is_rear"))
+    compass_deg = read_compass_heading() if is_rear else None
+    bar = build_gps_bar_text(gps_state, note, now_local, compass_deg=compass_deg)
     has_fix = bar["has_fix"]
 
     use_flash_pulse = False
-    is_rear = bool(cam.get("is_rear"))
     if is_rear and flash_available():
         if flash_mode == "on":
             use_flash_pulse = True
@@ -1044,7 +1109,7 @@ def capture_gps_photo(
     if not ok_jpg:
         return False, err_jpg, has_fix
 
-    ok_exif, err_exif = embed_exif_gps(str(out_p), gps_state, note, now_local)
+    ok_exif, err_exif = embed_exif_gps(str(out_p), gps_state, note, now_local, compass_deg=compass_deg)
     if not ok_exif and err_exif:
         return True, f"Guardada (aviso EXIF: {err_exif})", has_fix
     return True, str(out_p), has_fix
@@ -1093,6 +1158,7 @@ class F110CameraWindow(Adw.ApplicationWindow):
         self._screen_transform = 0
         self._display_sub_id = 0
         self._dbus_conn: Gio.DBusConnection | None = None
+        self._compass_heading: float | None = read_compass_heading()
         self._active_roi: tuple[float, float] | None = None
         self._reticle_xy: tuple[float, float] | None = None
         self._reticle_locked = False
@@ -2063,11 +2129,14 @@ class F110CameraWindow(Adw.ApplicationWindow):
     def _on_clock_tick(self) -> bool:
         if self._stop_event.is_set():
             return False
+        self._compass_heading = read_compass_heading()
         self._update_gps_hud()
         return True
 
     def _update_gps_hud(self) -> bool:
-        bar = build_gps_bar_text(self._gps_state, self._note_text, datetime.now())
+        cam = self._get_active_cam()
+        az = self._compass_heading if (cam and cam.get("is_rear")) else None
+        bar = build_gps_bar_text(self._gps_state, self._note_text, datetime.now(), compass_deg=az)
         self._hud_lp.set_text(bar["left_primary"])
         self._hud_ld.set_text(bar["left_detail"])
         self._hud_rp.set_text(bar["right_primary"])
